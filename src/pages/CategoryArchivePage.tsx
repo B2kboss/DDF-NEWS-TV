@@ -80,7 +80,7 @@ export function CategoryArchivePage({
       setLoading(true);
       try {
         if (isGalleryMode) {
-          const res = await fetch('/api/public/gallery');
+          const res = await fetch('/api/public/gallery', { cache: 'no-store' });
           if (res.ok && active) {
             const d = await res.json();
             setPhotos(d.photos || []);
@@ -95,7 +95,7 @@ export function CategoryArchivePage({
         params.set('page', String(page));
         params.set('limit', '16');
 
-        const res = await fetch(`/api/public/news?${params.toString()}`);
+        const res = await fetch(`/api/public/news?${params.toString()}`, { cache: 'no-store' });
         if (res.ok && active) {
           const d = await res.json();
           setItems(d.items || []);

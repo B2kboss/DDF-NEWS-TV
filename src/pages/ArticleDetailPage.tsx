@@ -44,7 +44,7 @@ export function ArticleDetailPage({ slug, onNavigate }: ArticleDetailPageProps) 
       setLoading(true);
       setError('');
       try {
-        const res = await fetch(`/api/public/news/${encodeURIComponent(slug)}`);
+        const res = await fetch(`/api/public/news/${encodeURIComponent(slug)}`, { cache: 'no-store' });
         if (!active) return;
         if (!res.ok) {
           setError('সংবাদটি খুঁজে পাওয়া যায়নি অথবা এখনো প্রকাশিত হয়নি।');

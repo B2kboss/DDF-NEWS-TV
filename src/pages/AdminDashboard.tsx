@@ -307,11 +307,18 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   };
 
   const handleDeleteNews = async (id: number) => {
-    const res = await authFetch(`/api/newsroom/news/${id}`, { method: 'DELETE' });
-    if (res.ok) {
+    try {
+      const res = await authFetch(`/api/newsroom/news/${id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({} as { error?: string }));
+      if (!res.ok) {
+        notify(false, data.error || 'সংবাদটি মুছে ফেলা যায়নি।');
+        return;
+      }
       setAllNews((prev) => prev.filter((n) => n.id !== id));
-      await refreshPortal();
-      notify(true, 'সংবাদটি মুছে ফেলা হয়েছে।');
+      await Promise.all([loadNews(), loadAnalytics(), refreshPortal()]);
+      notify(true, 'সংবাদটি স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+    } catch {
+      notify(false, 'সংবাদটি মুছে ফেলার সময় সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে।');
     }
   };
 

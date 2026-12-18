@@ -61,7 +61,7 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
 
   const refreshPortal = useCallback(async () => {
     try {
-      const res = await fetch('/api/public/bootstrap');
+      const res = await fetch('/api/public/bootstrap', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         setSettings({ ...DEFAULT_SETTINGS, ...(data.settings || {}) });

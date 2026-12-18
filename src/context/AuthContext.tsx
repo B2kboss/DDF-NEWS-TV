@@ -165,6 +165,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       return fetch(input, {
         ...init,
+        cache: init.cache ?? 'no-store',
         credentials: init.credentials ?? 'include',
         headers,
       });

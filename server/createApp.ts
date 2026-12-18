@@ -34,7 +34,61 @@ import {
   sanitizeRichHtml,
   validateImageMagicBytes,
 } from './sanitize.ts';
-import { createEphemeralSupabaseAuthClient, uploadBufferToSupabaseStorage } from './supabaseAdmin.ts';
+import {
+  createEphemeralSupabaseAuthClient,
+  isServerSupabaseConfigured,
+  uploadBufferToSupabaseStorage,
+} from './supabaseAdmin.ts';
+import {
+  createAdInSupabase,
+  createAdvertiserInSupabase,
+  createBreakingInSupabase,
+  createCategoryInSupabase,
+  createCommentInSupabase,
+  createContactMessageInSupabase,
+  createMediaInSupabase,
+  createNewsInSupabase,
+  createUserInSupabase,
+  deleteAdInSupabase,
+  deleteAdvertiserInSupabase,
+  deleteBreakingInSupabase,
+  deleteCategoryInSupabase,
+  deleteCommentInSupabase,
+  deleteMediaInSupabase,
+  deleteNewsInSupabase,
+  findSupabaseUserByEmail,
+  getAdminAnalyticsFromSupabase,
+  getAdsAnalyticsFromSupabase,
+  getArticleDetailFromSupabase,
+  getGalleryFromSupabase,
+  getInboxFromSupabase,
+  getPublicBootstrapFromSupabase,
+  getSitemapDataFromSupabase,
+  getUserExtrasFromSupabase,
+  listAdminNewsFromSupabase,
+  listAdsFromSupabase,
+  listAdvertisersFromSupabase,
+  listBreakingFromSupabase,
+  listCommentsFromSupabase,
+  listMediaFromSupabase,
+  listMySubmissionsFromSupabase,
+  listPublicNewsFromSupabase,
+  listReportersFromSupabase,
+  listUsersAndReportersFromSupabase,
+  markNotificationsReadInSupabase,
+  subscribeNewsletterInSupabase,
+  trackAdEventInSupabase,
+  updateAdInSupabase,
+  updateAdvertiserInSupabase,
+  updateBreakingInSupabase,
+  updateCategoryInSupabase,
+  updateCommentInSupabase,
+  updateMessageStatusInSupabase,
+  updateNewsInSupabase,
+  updateReporterInSupabase,
+  updateUserInSupabase,
+  upsertSupabaseSettings,
+} from './supabaseRepo.ts';
 
 if (fs.existsSync(path.resolve(process.cwd(), '.env'))) {
   dotenv.config({ quiet: true });
@@ -72,6 +126,16 @@ export function createApp(): express.Express {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Never cache API responses in browsers, proxies, CDNs, or Vercel edge
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
     next();
   });
 
@@ -331,28 +395,41 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
-    const user = req.user!;
-    const reporter = db
-      .prepare('SELECT * FROM reporters WHERE user_id = ? LIMIT 1')
-      .get(user.id);
-    const notifications = db
-      .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
-      .all(user.id);
-    const shouldRotateToken =
-      !req.authToken ||
-      req.authSource === 'supabase' ||
-      !req.authTokenExp ||
-      req.authTokenExp - Date.now() < TOKEN_TTL_MS / 2;
+  app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = req.user!;
+      let reporter: unknown = null;
+      let notifications: unknown[] = [];
 
-    const responseToken = shouldRotateToken
-      ? issueSessionToken(user.id, user.role, user.email, user.full_name)
-      : req.authToken!;
+      if (isServerSupabaseConfigured()) {
+        const extras = await getUserExtrasFromSupabase(user);
+        reporter = extras.reporter;
+        notifications = extras.notifications;
+      } else {
+        reporter = db.prepare('SELECT * FROM reporters WHERE user_id = ? LIMIT 1').get(user.id);
+        notifications = db
+          .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
+          .all(user.id);
+      }
 
-    if (shouldRotateToken) {
-      setSessionCookie(req, res, responseToken);
+      const shouldRotateToken =
+        !req.authToken ||
+        req.authSource === 'supabase' ||
+        !req.authTokenExp ||
+        req.authTokenExp - Date.now() < TOKEN_TTL_MS / 2;
+
+      const responseToken = shouldRotateToken
+        ? issueSessionToken(user.id, user.role, user.email, user.full_name)
+        : req.authToken!;
+
+      if (shouldRotateToken) {
+        setSessionCookie(req, res, responseToken);
+      }
+      res.json({ user, reporter, notifications, token: responseToken });
+    } catch (err) {
+      console.error('Auth me error:', err);
+      res.status(500).json({ error: 'ব্যবহারকারীর তথ্য লোড করা যায়নি।' });
     }
-    res.json({ user, reporter, notifications, token: responseToken });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -360,9 +437,18 @@ export function createApp(): express.Express {
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/notifications/read', requireAuth, (req: AuthRequest, res) => {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
-    res.json({ ok: true });
+  app.post('/api/auth/notifications/read', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        await markNotificationsReadInSupabase(req.user!.email);
+      } else {
+        db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Notifications read error:', err);
+      res.status(500).json({ error: 'নোটিফিকেশন হালনাগাদ করা যায়নি।' });
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -403,9 +489,20 @@ export function createApp(): express.Express {
       const title = sanitizePlainText(req.body?.title, 160) || file.originalname || filename;
       const caption = sanitizePlainText(req.body?.caption, 300);
 
-      db.prepare(
-        'INSERT INTO media_gallery (title, caption, file_url, media_type, category_tag, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(title, caption, fileUrl, mediaType, sanitizePlainText(req.body?.category_tag, 80), req.user!.id);
+      if (isServerSupabaseConfigured()) {
+        await createMediaInSupabase({
+          title,
+          caption,
+          file_url: fileUrl,
+          media_type: mediaType,
+          category_tag: sanitizePlainText(req.body?.category_tag, 80),
+          user: req.user!,
+        });
+      } else {
+        db.prepare(
+          'INSERT INTO media_gallery (title, caption, file_url, media_type, category_tag, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(title, caption, fileUrl, mediaType, sanitizePlainText(req.body?.category_tag, 80), req.user!.id);
+      }
 
       res.status(201).json({ url: fileUrl, filename });
     } catch (err) {
@@ -418,8 +515,12 @@ export function createApp(): express.Express {
   // 3. PUBLIC PORTAL ENDPOINTS
   // ---------------------------------------------------------------------------
 
-  app.get('/api/public/bootstrap', (_req, res) => {
+  app.get('/api/public/bootstrap', async (_req, res) => {
     try {
+      if (isServerSupabaseConfigured()) {
+        res.json(await getPublicBootstrapFromSupabase());
+        return;
+      }
       promoteScheduledNews();
       expireEndedAdvertisements();
       const settings = getAllSettingsMap();
@@ -466,9 +567,8 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/public/news', (req, res) => {
+  app.get('/api/public/news', async (req, res) => {
     try {
-      promoteScheduledNews();
       const categorySlug = sanitizePlainText(req.query.category, 80);
       const location = sanitizePlainText(req.query.location, 80);
       const q = sanitizePlainText(req.query.q, 120);
@@ -480,6 +580,25 @@ export function createApp(): express.Express {
       const page = Math.max(1, Number(req.query.page || 1));
       const limit = Math.min(50, Math.max(1, Number(req.query.limit || 18)));
       const offset = (page - 1) * limit;
+
+      if (isServerSupabaseConfigured()) {
+        const result = await listPublicNewsFromSupabase({
+          categorySlug,
+          location,
+          q,
+          date,
+          newsType,
+          featured,
+          important,
+          sort,
+          page,
+          limit,
+        });
+        res.json(result);
+        return;
+      }
+
+      promoteScheduledNews();
 
       const where: string[] = ["n.status = 'published'"];
       const params: (string | number)[] = [];
@@ -554,10 +673,23 @@ export function createApp(): express.Express {
     }
   });
 
-  app.get('/api/public/news/:slug', (req, res) => {
+  app.get('/api/public/news/:slug', async (req, res) => {
     try {
-      promoteScheduledNews();
       const rawSlug = decodeURIComponent(req.params.slug || '').trim();
+      if (isServerSupabaseConfigured()) {
+        const detail = await getArticleDetailFromSupabase(
+          rawSlug,
+          sanitizePlainText(req.headers.referer, 300),
+          sanitizePlainText(req.headers['user-agent'], 300),
+        );
+        if (!detail) {
+          res.status(404).json({ error: 'সংবাদটি খুঁজে পাওয়া যায়নি।' });
+          return;
+        }
+        res.json(detail);
+        return;
+      }
+      promoteScheduledNews();
       const article = db
         .prepare(
           `SELECT n.*, c.name_bn as category_name, c.name_en as category_name_en, c.slug as category_slug,
@@ -622,23 +754,9 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/public/news/:id/comments', (req, res) => {
+  app.post('/api/public/news/:id/comments', async (req, res) => {
     try {
-      const settings = getAllSettingsMap();
-      if (settings['comments_enabled'] === 'false') {
-        res.status(403).json({ error: 'মন্তব্য করার সুবিধা বর্তমানে বন্ধ রয়েছে।' });
-        return;
-      }
-
       const newsId = Number(req.params.id);
-      const exists = db
-        .prepare("SELECT id FROM news WHERE id = ? AND status = 'published'")
-        .get(newsId);
-      if (!exists) {
-        res.status(404).json({ error: 'সংবাদটি পাওয়া যায়নি।' });
-        return;
-      }
-
       const authorName = sanitizePlainText(req.body?.author_name, 80);
       const authorEmail = sanitizePlainText(req.body?.author_email, 140).toLowerCase();
       const body = sanitizePlainText(req.body?.body, 1500);
@@ -653,6 +771,37 @@ export function createApp(): express.Express {
       }
       if (body.length < 4) {
         res.status(400).json({ error: 'কমপক্ষে ৪ অক্ষরের মন্তব্য লিখুন।' });
+        return;
+      }
+
+      if (isServerSupabaseConfigured()) {
+        const result = await createCommentInSupabase({ newsId, authorName, authorEmail, body });
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.status(201).json({
+          id: result.id,
+          status: result.status,
+          message:
+            result.status === 'approved'
+              ? 'আপনার মন্তব্য প্রকাশিত হয়েছে।'
+              : 'আপনার মন্তব্য জমা হয়েছে। সম্পাদকের অনুমোদনের পর প্রকাশিত হবে।',
+        });
+        return;
+      }
+
+      const settings = getAllSettingsMap();
+      if (settings['comments_enabled'] === 'false') {
+        res.status(403).json({ error: 'মন্তব্য করার সুবিধা বর্তমানে বন্ধ রয়েছে।' });
+        return;
+      }
+
+      const exists = db
+        .prepare("SELECT id FROM news WHERE id = ? AND status = 'published'")
+        .get(newsId);
+      if (!exists) {
+        res.status(404).json({ error: 'সংবাদটি পাওয়া যায়নি।' });
         return;
       }
 
@@ -679,164 +828,220 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/public/ads/:id/track', (req, res) => {
-    const adId = Number(req.params.id);
-    const event = req.body?.event === 'click' ? 'click' : 'impression';
-    if (!Number.isFinite(adId)) {
-      res.status(400).json({ error: 'Invalid ad ID' });
-      return;
-    }
+  app.post('/api/public/ads/:id/track', async (req, res) => {
+    try {
+      const adId = Number(req.params.id);
+      const event = req.body?.event === 'click' ? 'click' : 'impression';
+      if (!Number.isFinite(adId)) {
+        res.status(400).json({ error: 'Invalid ad ID' });
+        return;
+      }
 
-    const adRow = db
-      .prepare("SELECT id, position, status, is_active FROM advertisements WHERE id = ? AND is_active = 1 AND status = 'active'")
-      .get(adId) as { id: number; position: string; status: string; is_active: number } | undefined;
-    if (!adRow) {
-      res.status(404).json({ error: 'Ad not active' });
-      return;
-    }
+      const clientIp =
+        (typeof req.headers['x-forwarded-for'] === 'string'
+          ? req.headers['x-forwarded-for'].split(',')[0]
+          : req.ip) || 'unknown';
+      const userAgent = sanitizePlainText(req.headers['user-agent'], 200);
+      const sessionToken = sanitizePlainText(req.body?.session_id, 64);
+      const sessionHash = hashFingerprint(`${clientIp}|${userAgent}|${sessionToken}`);
 
-    const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]
-        : req.ip) || 'unknown';
-    const userAgent = sanitizePlainText(req.headers['user-agent'], 200);
-    const sessionToken = sanitizePlainText(req.body?.session_id, 64);
-    const sessionHash = hashFingerprint(`${clientIp}|${userAgent}|${sessionToken}`);
+      if (isServerSupabaseConfigured()) {
+        const result = await trackAdEventInSupabase(adId, event, sessionHash);
+        if (!result.found) {
+          res.status(404).json({ error: 'Ad not active' });
+          return;
+        }
+        res.json({ ok: true, counted: result.counted });
+        return;
+      }
 
-    if (event === 'click') {
-      const recentClick = db
+      const adRow = db
+        .prepare("SELECT id, position, status, is_active FROM advertisements WHERE id = ? AND is_active = 1 AND status = 'active'")
+        .get(adId) as { id: number; position: string; status: string; is_active: number } | undefined;
+      if (!adRow) {
+        res.status(404).json({ error: 'Ad not active' });
+        return;
+      }
+
+      if (event === 'click') {
+        const recentClick = db
+          .prepare(
+            `SELECT id FROM ad_clicks
+             WHERE advertisement_id = ? AND session_hash = ?
+               AND created_at >= datetime('now', '-30 minutes')
+             LIMIT 1`,
+          )
+          .get(adId, sessionHash);
+        if (!recentClick) {
+          db.prepare('INSERT INTO ad_clicks (advertisement_id, position, session_hash) VALUES (?, ?, ?)').run(
+            adId,
+            adRow.position,
+            sessionHash,
+          );
+          db.prepare('UPDATE advertisements SET clicks = clicks + 1 WHERE id = ?').run(adId);
+        }
+        res.json({ ok: true, counted: !recentClick });
+        return;
+      }
+
+      const recentImpression = db
         .prepare(
-          `SELECT id FROM ad_clicks
+          `SELECT id FROM ad_impressions
            WHERE advertisement_id = ? AND session_hash = ?
-             AND created_at >= datetime('now', '-30 minutes')
+             AND created_at >= datetime('now', '-10 minutes')
            LIMIT 1`,
         )
         .get(adId, sessionHash);
-      if (!recentClick) {
-        db.prepare('INSERT INTO ad_clicks (advertisement_id, position, session_hash) VALUES (?, ?, ?)').run(
+      if (!recentImpression) {
+        db.prepare('INSERT INTO ad_impressions (advertisement_id, position, session_hash) VALUES (?, ?, ?)').run(
           adId,
           adRow.position,
           sessionHash,
         );
-        db.prepare('UPDATE advertisements SET clicks = clicks + 1 WHERE id = ?').run(adId);
+        db.prepare('UPDATE advertisements SET impressions = impressions + 1 WHERE id = ?').run(adId);
       }
-      res.json({ ok: true, counted: !recentClick });
-      return;
+      res.json({ ok: true, counted: !recentImpression });
+    } catch (err) {
+      console.error('Ad track error:', err);
+      res.status(500).json({ error: 'Ad tracking failed' });
     }
-
-    const recentImpression = db
-      .prepare(
-        `SELECT id FROM ad_impressions
-         WHERE advertisement_id = ? AND session_hash = ?
-           AND created_at >= datetime('now', '-10 minutes')
-         LIMIT 1`,
-      )
-      .get(adId, sessionHash);
-    if (!recentImpression) {
-      db.prepare('INSERT INTO ad_impressions (advertisement_id, position, session_hash) VALUES (?, ?, ?)').run(
-        adId,
-        adRow.position,
-        sessionHash,
-      );
-      db.prepare('UPDATE advertisements SET impressions = impressions + 1 WHERE id = ?').run(adId);
-    }
-    res.json({ ok: true, counted: !recentImpression });
   });
 
-  app.post('/api/public/newsletter', (req, res) => {
-    const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'সঠিক ইমেইল ঠিকানা দিন।' });
-      return;
+  app.post('/api/public/newsletter', async (req, res) => {
+    try {
+      const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'সঠিক ইমেইল ঠিকানা দিন।' });
+        return;
+      }
+      if (isServerSupabaseConfigured()) {
+        await subscribeNewsletterInSupabase(email);
+      } else {
+        db.prepare(
+          'INSERT INTO newsletter_subscribers (email, is_active) VALUES (?, 1) ON CONFLICT(email) DO UPDATE SET is_active = 1',
+        ).run(email);
+      }
+      res.status(201).json({ message: 'নিউজলেটার সাবস্ক্রিপশন সফল হয়েছে।' });
+    } catch (err) {
+      console.error('Newsletter error:', err);
+      res.status(500).json({ error: 'সাবস্ক্রিপশন সম্পন্ন করা যায়নি।' });
     }
-    db.prepare(
-      'INSERT INTO newsletter_subscribers (email, is_active) VALUES (?, 1) ON CONFLICT(email) DO UPDATE SET is_active = 1',
-    ).run(email);
-    res.status(201).json({ message: 'নিউজলেটার সাবস্ক্রিপশন সফল হয়েছে।' });
   });
 
-  app.post('/api/public/contact', (req, res) => {
-    const name = sanitizePlainText(req.body?.name, 100);
-    const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
-    const phone = sanitizePlainText(req.body?.phone, 40);
-    const subject = sanitizePlainText(req.body?.subject, 160);
-    const message = sanitizePlainText(req.body?.message, 2500);
+  app.post('/api/public/contact', async (req, res) => {
+    try {
+      const name = sanitizePlainText(req.body?.name, 100);
+      const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
+      const phone = sanitizePlainText(req.body?.phone, 40);
+      const subject = sanitizePlainText(req.body?.subject, 160);
+      const message = sanitizePlainText(req.body?.message, 2500);
 
-    if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || subject.length < 2 || message.length < 5) {
-      res.status(400).json({ error: 'অনুগ্রহ করে সকল প্রয়োজনীয় তথ্য সঠিকভাবে পূরণ করুন।' });
-      return;
+      if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || subject.length < 2 || message.length < 5) {
+        res.status(400).json({ error: 'অনুগ্রহ করে সকল প্রয়োজনীয় তথ্য সঠিকভাবে পূরণ করুন।' });
+        return;
+      }
+
+      if (isServerSupabaseConfigured()) {
+        await createContactMessageInSupabase({ name, email, phone, subject, message });
+      } else {
+        db.prepare(
+          'INSERT INTO contact_messages (name, email, phone, subject, message) VALUES (?, ?, ?, ?, ?)',
+        ).run(name, email, phone, subject, message);
+      }
+
+      res.status(201).json({ message: 'আপনার বার্তা সফলভাবে পাঠানো হয়েছে।' });
+    } catch (err) {
+      console.error('Contact error:', err);
+      res.status(500).json({ error: 'বার্তা পাঠানো যায়নি।' });
     }
-
-    db.prepare(
-      'INSERT INTO contact_messages (name, email, phone, subject, message) VALUES (?, ?, ?, ?, ?)',
-    ).run(name, email, phone, subject, message);
-
-    res.status(201).json({ message: 'আপনার বার্তা সফলভাবে পাঠানো হয়েছে।' });
   });
 
-  app.post('/api/public/reporter-application', (req, res) => {
-    const name = sanitizePlainText(req.body?.name, 100);
-    const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
-    const phone = sanitizePlainText(req.body?.phone, 40);
-    const location = sanitizePlainText(req.body?.location, 100);
-    const experience = sanitizePlainText(req.body?.experience, 2000);
+  app.post('/api/public/reporter-application', async (req, res) => {
+    try {
+      const name = sanitizePlainText(req.body?.name, 100);
+      const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
+      const phone = sanitizePlainText(req.body?.phone, 40);
+      const location = sanitizePlainText(req.body?.location, 100);
+      const experience = sanitizePlainText(req.body?.experience, 2000);
 
-    if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || location.length < 2 || experience.length < 10) {
-      res.status(400).json({ error: 'অনুগ্রহ করে সকল প্রয়োজনীয় তথ্য সঠিকভাবে পূরণ করুন।' });
-      return;
+      if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || location.length < 2 || experience.length < 10) {
+        res.status(400).json({ error: 'অনুগ্রহ করে সকল প্রয়োজনীয় তথ্য সঠিকভাবে পূরণ করুন।' });
+        return;
+      }
+
+      const subject = `[প্রতিবেদক আবেদন] ${location}`;
+      const message = `আগ্রহী এলাকা: ${location}\nফোন: ${phone || 'প্রদান করা হয়নি'}\n\nঅভিজ্ঞতা ও বিবরণ:\n${experience}`;
+      if (isServerSupabaseConfigured()) {
+        await createContactMessageInSupabase({ name, email, phone, subject, message });
+      } else {
+        db.prepare(
+          'INSERT INTO contact_messages (name, email, phone, subject, message) VALUES (?, ?, ?, ?, ?)',
+        ).run(name, email, phone, subject, message);
+      }
+
+      res.status(201).json({
+        message: 'আপনার প্রতিবেদক আবেদনটি বার্তাকক্ষে জমা হয়েছে। অ্যাডমিন যাচাই করে অ্যাকাউন্ট অনুমোদন করবেন।',
+      });
+    } catch (err) {
+      console.error('Reporter application error:', err);
+      res.status(500).json({ error: 'আবেদন জমা দেওয়া যায়নি।' });
     }
-
-    db.prepare(
-      'INSERT INTO contact_messages (name, email, phone, subject, message) VALUES (?, ?, ?, ?, ?)',
-    ).run(
-      name,
-      email,
-      phone,
-      `[প্রতিবেদক আবেদন] ${location}`,
-      `আগ্রহী এলাকা: ${location}\nফোন: ${phone || 'প্রদান করা হয়নি'}\n\nঅভিজ্ঞতা ও বিবরণ:\n${experience}`,
-    );
-
-    res.status(201).json({
-      message: 'আপনার প্রতিবেদক আবেদনটি বার্তাকক্ষে জমা হয়েছে। অ্যাডমিন যাচাই করে অ্যাকাউন্ট অনুমোদন করবেন।',
-    });
   });
 
-  app.get('/api/public/gallery', (_req, res) => {
-    const photos = db
-      .prepare("SELECT * FROM media_gallery WHERE media_type = 'photo' ORDER BY created_at DESC LIMIT 60")
-      .all();
-    const videos = db
-      .prepare(
-        `SELECT n.id, n.title, n.slug, n.summary, n.featured_image, n.video_url, n.published_at,
-                c.name_bn as category_name
-         FROM news n
-         JOIN categories c ON n.category_id = c.id
-         WHERE n.status = 'published' AND n.news_type = 'video'
-         ORDER BY COALESCE(n.published_at, n.created_at) DESC LIMIT 30`,
-      )
-      .all();
-    res.json({ photos, videos });
+  app.get('/api/public/gallery', async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json(await getGalleryFromSupabase());
+        return;
+      }
+      const photos = db
+        .prepare("SELECT * FROM media_gallery WHERE media_type = 'photo' ORDER BY created_at DESC LIMIT 60")
+        .all();
+      const videos = db
+        .prepare(
+          `SELECT n.id, n.title, n.slug, n.summary, n.featured_image, n.video_url, n.published_at,
+                  c.name_bn as category_name
+           FROM news n
+           JOIN categories c ON n.category_id = c.id
+           WHERE n.status = 'published' AND n.news_type = 'video'
+           ORDER BY COALESCE(n.published_at, n.created_at) DESC LIMIT 30`,
+        )
+        .all();
+      res.json({ photos, videos });
+    } catch (err) {
+      console.error('Gallery error:', err);
+      res.status(500).json({ error: 'গ্যালারি লোড করা যায়নি।' });
+    }
   });
 
   // ---------------------------------------------------------------------------
   // 4. REPORTER & NEWSROOM SUBMISSION ENDPOINTS
   // ---------------------------------------------------------------------------
 
-  app.get('/api/newsroom/my-submissions', requireAuth, (req: AuthRequest, res) => {
-    const rows = db
-      .prepare(
-        `SELECT n.*, c.name_bn as category_name, c.slug as category_slug
-         FROM news n
-         JOIN categories c ON n.category_id = c.id
-         WHERE n.author_user_id = ?
-         ORDER BY n.updated_at DESC, n.id DESC
-         LIMIT 100`,
-      )
-      .all(req.user!.id);
-    res.json({ items: rows });
+  app.get('/api/newsroom/my-submissions', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listMySubmissionsFromSupabase(req.user!) });
+        return;
+      }
+      const rows = db
+        .prepare(
+          `SELECT n.*, c.name_bn as category_name, c.slug as category_slug
+           FROM news n
+           JOIN categories c ON n.category_id = c.id
+           WHERE n.author_user_id = ?
+           ORDER BY n.updated_at DESC, n.id DESC
+           LIMIT 100`,
+        )
+        .all(req.user!.id);
+      res.json({ items: rows });
+    } catch (err) {
+      console.error('My submissions error:', err);
+      res.status(500).json({ error: 'প্রতিবেদনের তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.post('/api/newsroom/news', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/newsroom/news', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = req.user!;
       const isEditorialAdmin = ['super_admin', 'admin', 'editor'].includes(user.role);
@@ -873,13 +1078,6 @@ export function createApp(): express.Express {
         res.status(400).json({ error: 'সংবাদের বিভাগ নির্বাচন করুন।' });
         return;
       }
-      const categoryExists = db
-        .prepare('SELECT id FROM categories WHERE id = ? LIMIT 1')
-        .get(categoryId) as { id: number } | undefined;
-      if (!categoryExists) {
-        res.status(400).json({ error: 'নির্বাচিত বিভাগটি পাওয়া যায়নি।' });
-        return;
-      }
       if (featuredImage && !isValidSafeUrl(featuredImage, true)) {
         res.status(400).json({ error: 'অবৈধ ছবির লিংক।' });
         return;
@@ -896,19 +1094,63 @@ export function createApp(): express.Express {
         requestedStatus = 'draft';
       }
 
-      const scheduledAt =
+      const scheduledAtIso =
         requestedStatus === 'scheduled' && req.body?.scheduled_at
-          ? new Date(String(req.body.scheduled_at)).toISOString().replace('T', ' ').slice(0, 19)
+          ? new Date(String(req.body.scheduled_at)).toISOString()
           : null;
-      const publishedAt =
-        requestedStatus === 'published'
-          ? new Date().toISOString().replace('T', ' ').slice(0, 19)
-          : null;
-
-      let reporterId: number | null =
+      const publishedAtIso = requestedStatus === 'published' ? new Date().toISOString() : null;
+      const requestedReporterId =
         isEditorialAdmin && Number.isFinite(Number(req.body?.reporter_id)) && Number(req.body?.reporter_id) > 0
           ? Number(req.body.reporter_id)
           : null;
+
+      if (isServerSupabaseConfigured()) {
+        const slug = generateNewsSlug(title, sanitizePlainText(req.body?.slug, 100));
+        const result = await createNewsInSupabase({
+          title,
+          slug,
+          subtitle,
+          summary,
+          contentHtml,
+          featuredImage,
+          featuredCaption,
+          categoryId,
+          location,
+          requestedReporterId,
+          status: requestedStatus,
+          isFeatured: Boolean(isEditorialAdmin && req.body?.is_featured),
+          isImportant: Boolean(isEditorialAdmin && req.body?.is_important),
+          isBreaking: Boolean(isEditorialAdmin && req.body?.is_breaking),
+          newsType: newsType as 'article' | 'video' | 'photo',
+          videoUrl,
+          galleryImages,
+          publishedAt: publishedAtIso,
+          scheduledAt: scheduledAtIso,
+          seoTitle: sanitizePlainText(req.body?.seo_title, 180) || title,
+          seoDescription: sanitizePlainText(req.body?.seo_description, 320) || summary,
+          seoKeywords: sanitizePlainText(req.body?.seo_keywords, 240),
+          user,
+          isEditorialAdmin,
+        });
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.status(201).json({ item: result.item });
+        return;
+      }
+
+      const categoryExists = db
+        .prepare('SELECT id FROM categories WHERE id = ? LIMIT 1')
+        .get(categoryId) as { id: number } | undefined;
+      if (!categoryExists) {
+        res.status(400).json({ error: 'নির্বাচিত বিভাগটি পাওয়া যায়নি।' });
+        return;
+      }
+
+      const scheduledAt = scheduledAtIso ? scheduledAtIso.replace('T', ' ').slice(0, 19) : null;
+      const publishedAt = publishedAtIso ? publishedAtIso.replace('T', ' ').slice(0, 19) : null;
+      let reporterId: number | null = requestedReporterId;
 
       if (reporterId) {
         const repExists = db
@@ -1009,10 +1251,55 @@ export function createApp(): express.Express {
     }
   });
 
-  app.put('/api/newsroom/news/:id', requireAuth, (req: AuthRequest, res) => {
+  app.put('/api/newsroom/news/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = req.user!;
       const newsId = Number(req.params.id);
+      const isEditorialAdmin = ['super_admin', 'admin', 'editor'].includes(user.role);
+
+      if (isServerSupabaseConfigured()) {
+        const result = await updateNewsInSupabase(
+          newsId,
+          (req.body || {}) as Record<string, unknown>,
+          {
+            title: req.body?.title !== undefined ? sanitizePlainText(req.body.title, 260) : undefined,
+            subtitle: req.body?.subtitle !== undefined ? sanitizePlainText(req.body.subtitle, 260) : undefined,
+            summary: req.body?.summary !== undefined ? sanitizePlainText(req.body.summary, 600) : undefined,
+            contentHtml:
+              typeof req.body?.content_html === 'string' ? sanitizeRichHtml(req.body.content_html) : undefined,
+            featuredImage:
+              typeof req.body?.featured_image === 'string' ? sanitizePlainText(req.body.featured_image, 500) : undefined,
+            featuredCaption:
+              typeof req.body?.featured_caption === 'string' ? sanitizePlainText(req.body.featured_caption, 260) : undefined,
+            categoryId: req.body?.category_id ? Number(req.body.category_id) : undefined,
+            location: req.body?.location !== undefined ? sanitizePlainText(req.body.location, 100) : undefined,
+            newsType: ['article', 'video', 'photo'].includes(req.body?.news_type) ? req.body.news_type : undefined,
+            videoUrl: typeof req.body?.video_url === 'string' ? sanitizePlainText(req.body.video_url, 400) : undefined,
+            galleryImages: Array.isArray(req.body?.gallery_images)
+              ? req.body.gallery_images.filter((u: unknown) => typeof u === 'string' && isValidSafeUrl(u, true)).slice(0, 20)
+              : undefined,
+            requestedStatus: req.body?.status !== undefined ? sanitizePlainText(req.body.status, 20) : undefined,
+            scheduledAtRaw: req.body?.scheduled_at ? String(req.body.scheduled_at) : undefined,
+            reporterId:
+              isEditorialAdmin && Number.isFinite(Number(req.body?.reporter_id)) && Number(req.body?.reporter_id) > 0
+                ? Number(req.body.reporter_id)
+                : null,
+            seoTitle: req.body?.seo_title !== undefined ? sanitizePlainText(req.body.seo_title, 180) : undefined,
+            seoDescription:
+              req.body?.seo_description !== undefined ? sanitizePlainText(req.body.seo_description, 320) : undefined,
+            seoKeywords: req.body?.seo_keywords !== undefined ? sanitizePlainText(req.body.seo_keywords, 240) : undefined,
+          },
+          user,
+          isEditorialAdmin,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.json({ item: result.item });
+        return;
+      }
+
       const existing = db.prepare('SELECT * FROM news WHERE id = ?').get(newsId) as
         | Record<string, unknown>
         | undefined;
@@ -1021,7 +1308,6 @@ export function createApp(): express.Express {
         return;
       }
 
-      const isEditorialAdmin = ['super_admin', 'admin', 'editor'].includes(user.role);
       if (!isEditorialAdmin) {
         if (Number(existing['author_user_id']) !== user.id) {
           res.status(403).json({ error: 'অন্যের প্রতিবেদন সম্পাদনার অনুমতি নেই।' });
@@ -1178,23 +1464,44 @@ export function createApp(): express.Express {
     }
   });
 
-  app.delete('/api/newsroom/news/:id', requireAuth, (req: AuthRequest, res) => {
-    const user = req.user!;
-    const newsId = Number(req.params.id);
-    const existing = db.prepare('SELECT id, author_user_id, status FROM news WHERE id = ?').get(newsId) as
-      | { id: number; author_user_id: number | null; status: string }
-      | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'সংবাদটি পাওয়া যায়নি।' });
-      return;
+  app.delete('/api/newsroom/news/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = req.user!;
+      const newsId = Number(req.params.id);
+      if (!Number.isInteger(newsId) || newsId <= 0) {
+        res.status(400).json({ error: 'অবৈধ সংবাদ আইডি।' });
+        return;
+      }
+      const isEditorialAdmin = ['super_admin', 'admin', 'editor'].includes(user.role);
+      if (isServerSupabaseConfigured()) {
+        const result = await deleteNewsInSupabase(newsId, user, isEditorialAdmin);
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true, deletedId: result.deletedId, changes: result.changes });
+        return;
+      }
+      const existing = db.prepare('SELECT id, slug, author_user_id, status FROM news WHERE id = ?').get(newsId) as
+        | { id: number; slug: string; author_user_id: number | null; status: string }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'সংবাদটি পাওয়া যায়নি।' });
+        return;
+      }
+      if (!isEditorialAdmin && (existing.author_user_id !== user.id || existing.status !== 'draft')) {
+        res.status(403).json({ error: 'এই সংবাদটি মুছে ফেলার অনুমতি নেই।' });
+        return;
+      }
+      const result = db.prepare('DELETE FROM news WHERE id = ?').run(newsId);
+      if (existing.slug) {
+        db.prepare('DELETE FROM breaking_news WHERE news_slug = ?').run(existing.slug);
+      }
+      res.json({ ok: true, deletedId: newsId, changes: Number(result.changes || 0) });
+    } catch (err) {
+      console.error('Delete news error:', err);
+      res.status(500).json({ error: 'সংবাদটি মুছে ফেলা যায়নি।' });
     }
-    const isEditorialAdmin = ['super_admin', 'admin', 'editor'].includes(user.role);
-    if (!isEditorialAdmin && (existing.author_user_id !== user.id || existing.status !== 'draft')) {
-      res.status(403).json({ error: 'এই সংবাদটি মুছে ফেলার অনুমতি নেই।' });
-      return;
-    }
-    db.prepare('DELETE FROM news WHERE id = ?').run(newsId);
-    res.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------------
@@ -1204,9 +1511,14 @@ export function createApp(): express.Express {
   const requireEditorialAdmin = [requireAuth, requireRole(['super_admin', 'admin', 'editor'])];
   const requireSystemAdmin = [requireAuth, requireRole(['super_admin', 'admin'])];
 
-  app.get('/api/admin/analytics', ...requireEditorialAdmin, (_req, res) => {
-    promoteScheduledNews();
-    expireEndedAdvertisements();
+  app.get('/api/admin/analytics', ...requireEditorialAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json(await getAdminAnalyticsFromSupabase());
+        return;
+      }
+      promoteScheduledNews();
+      expireEndedAdvertisements();
     const publishedCount = (db.prepare("SELECT COUNT(*) as c FROM news WHERE status = 'published'").get() as { c: number }).c;
     const draftCount = (db.prepare("SELECT COUNT(*) as c FROM news WHERE status = 'draft'").get() as { c: number }).c;
     const pendingCount = (db.prepare("SELECT COUNT(*) as c FROM news WHERE status = 'pending'").get() as { c: number }).c;
@@ -1241,57 +1553,70 @@ export function createApp(): express.Express {
       )
       .all();
 
-    res.json({
-      stats: {
-        publishedCount,
-        draftCount,
-        pendingCount,
-        scheduledCount,
-        totalViews,
-        categoriesCount,
-        reportersCount,
-        pendingCommentsCount,
-        unreadMessagesCount,
-        subscribersCount,
-        activeAdsCount,
-        totalAdImpressions,
-        totalAdClicks,
-      },
-      recentNews,
-      topViewed,
-    });
+      res.json({
+        stats: {
+          publishedCount,
+          draftCount,
+          pendingCount,
+          scheduledCount,
+          totalViews,
+          categoriesCount,
+          reportersCount,
+          pendingCommentsCount,
+          unreadMessagesCount,
+          subscribersCount,
+          activeAdsCount,
+          totalAdImpressions,
+          totalAdClicks,
+        },
+        recentNews,
+        topViewed,
+      });
+    } catch (err) {
+      console.error('Admin analytics error:', err);
+      res.status(500).json({ error: 'পরিসংখ্যান লোড করা যায়নি।' });
+    }
   });
 
-  app.get('/api/admin/news', ...requireEditorialAdmin, (req, res) => {
-    promoteScheduledNews();
-    const status = sanitizePlainText(req.query.status, 20);
-    const q = sanitizePlainText(req.query.q, 120);
-    const where: string[] = ['1=1'];
-    const params: (string | number)[] = [];
-    if (status && ['draft', 'pending', 'published', 'scheduled', 'rejected'].includes(status)) {
-      where.push('n.status = ?');
-      params.push(status);
+  app.get('/api/admin/news', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const status = sanitizePlainText(req.query.status, 20);
+      const q = sanitizePlainText(req.query.q, 120);
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listAdminNewsFromSupabase({ status, q }) });
+        return;
+      }
+      promoteScheduledNews();
+      const where: string[] = ['1=1'];
+      const params: (string | number)[] = [];
+      if (status && ['draft', 'pending', 'published', 'scheduled', 'rejected'].includes(status)) {
+        where.push('n.status = ?');
+        params.push(status);
+      }
+      if (q) {
+        where.push('(n.title LIKE ? OR n.location LIKE ?)');
+        params.push(`%${q}%`, `%${q}%`);
+      }
+      const items = db
+        .prepare(
+          `SELECT n.*, c.name_bn as category_name, c.slug as category_slug, r.name as reporter_name
+           FROM news n
+           JOIN categories c ON n.category_id = c.id
+           LEFT JOIN reporters r ON n.reporter_id = r.id
+           WHERE ${where.join(' AND ')}
+           ORDER BY n.updated_at DESC, n.id DESC
+           LIMIT 200`,
+        )
+        .all(...params);
+      res.json({ items });
+    } catch (err) {
+      console.error('Admin news list error:', err);
+      res.status(500).json({ error: 'সংবাদ তালিকা লোড করা যায়নি।' });
     }
-    if (q) {
-      where.push('(n.title LIKE ? OR n.location LIKE ?)');
-      params.push(`%${q}%`, `%${q}%`);
-    }
-    const items = db
-      .prepare(
-        `SELECT n.*, c.name_bn as category_name, c.slug as category_slug, r.name as reporter_name
-         FROM news n
-         JOIN categories c ON n.category_id = c.id
-         LEFT JOIN reporters r ON n.reporter_id = r.id
-         WHERE ${where.join(' AND ')}
-         ORDER BY n.updated_at DESC, n.id DESC
-         LIMIT 200`,
-      )
-      .all(...params);
-    res.json({ items });
   });
 
   // Categories CRUD
-  app.post('/api/admin/categories', ...requireEditorialAdmin, (req, res) => {
+  app.post('/api/admin/categories', ...requireEditorialAdmin, async (req, res) => {
     const nameBn = sanitizePlainText(req.body?.name_bn, 80);
     const nameEn = sanitizePlainText(req.body?.name_en, 80) || nameBn;
     const slug = sanitizePlainText(req.body?.slug, 80).toLowerCase().replace(/[^a-z0-9-]/g, '-');
@@ -1306,6 +1631,23 @@ export function createApp(): express.Express {
       return;
     }
     try {
+      if (isServerSupabaseConfigured()) {
+        const result = await createCategoryInSupabase({
+          parent_id: parentId,
+          name_bn: nameBn,
+          name_en: nameEn,
+          slug,
+          description,
+          is_region: Boolean(isRegion),
+          display_order: displayOrder,
+        });
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.status(201).json({ id: result.id });
+        return;
+      }
       const r = db
         .prepare(
           'INSERT INTO categories (parent_id, name_bn, name_en, slug, description, is_region, display_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -1317,120 +1659,229 @@ export function createApp(): express.Express {
     }
   });
 
-  app.put('/api/admin/categories/:id', ...requireEditorialAdmin, (req, res) => {
-    const id = Number(req.params.id);
-    const nameBn = sanitizePlainText(req.body?.name_bn, 80);
-    const nameEn = sanitizePlainText(req.body?.name_en, 80);
-    const description = sanitizePlainText(req.body?.description, 240);
-    const isActive = req.body?.is_active === false ? 0 : 1;
-    const displayOrder = Number(req.body?.display_order || 0);
-    db.prepare(
-      'UPDATE categories SET name_bn = ?, name_en = ?, description = ?, is_active = ?, display_order = ? WHERE id = ?',
-    ).run(nameBn, nameEn, description, isActive, displayOrder, id);
-    res.json({ ok: true });
+  app.put('/api/admin/categories/:id', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const nameBn = sanitizePlainText(req.body?.name_bn, 80);
+      const nameEn = sanitizePlainText(req.body?.name_en, 80);
+      const description = sanitizePlainText(req.body?.description, 240);
+      const isActive = req.body?.is_active === false ? 0 : 1;
+      const displayOrder = Number(req.body?.display_order || 0);
+      if (isServerSupabaseConfigured()) {
+        await updateCategoryInSupabase(id, {
+          name_bn: nameBn,
+          name_en: nameEn,
+          description,
+          is_active: Boolean(isActive),
+          display_order: displayOrder,
+        });
+      } else {
+        db.prepare(
+          'UPDATE categories SET name_bn = ?, name_en = ?, description = ?, is_active = ?, display_order = ? WHERE id = ?',
+        ).run(nameBn, nameEn, description, isActive, displayOrder, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update category error:', err);
+      res.status(500).json({ error: 'বিভাগ হালনাগাদ করা যায়নি।' });
+    }
   });
 
-  app.delete('/api/admin/categories/:id', ...requireSystemAdmin, (req, res) => {
-    const id = Number(req.params.id);
-    const inUse = (db.prepare('SELECT COUNT(*) as c FROM news WHERE category_id = ?').get(id) as { c: number }).c;
-    if (inUse > 0) {
-      res.status(400).json({ error: 'এই বিভাগে সংবাদ রয়েছে, তাই মুছে ফেলা যাবে না।' });
-      return;
+  app.delete('/api/admin/categories/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (isServerSupabaseConfigured()) {
+        const result = await deleteCategoryInSupabase(id);
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true });
+        return;
+      }
+      const inUse = (db.prepare('SELECT COUNT(*) as c FROM news WHERE category_id = ?').get(id) as { c: number }).c;
+      if (inUse > 0) {
+        res.status(400).json({ error: 'এই বিভাগে সংবাদ রয়েছে, তাই মুছে ফেলা যাবে না।' });
+        return;
+      }
+      db.prepare('DELETE FROM categories WHERE id = ?').run(id);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete category error:', err);
+      res.status(500).json({ error: 'বিভাগ মুছে ফেলা যায়নি।' });
     }
-    db.prepare('DELETE FROM categories WHERE id = ?').run(id);
-    res.json({ ok: true });
   });
 
   // Breaking news CRUD
-  app.get('/api/admin/breaking', ...requireEditorialAdmin, (_req, res) => {
-    res.json({ items: db.prepare('SELECT * FROM breaking_news ORDER BY priority ASC, id DESC').all() });
-  });
-
-  app.post('/api/admin/breaking', ...requireEditorialAdmin, (req: AuthRequest, res) => {
-    const headline = sanitizePlainText(req.body?.headline, 240);
-    const newsSlug = sanitizePlainText(req.body?.news_slug, 120);
-    const externalUrl = sanitizePlainText(req.body?.external_url, 300);
-    const priority = Number(req.body?.priority || 1);
-    if (!headline) {
-      res.status(400).json({ error: 'ব্রেকিং নিউজের শিরোনাম লিখুন।' });
-      return;
+  app.get('/api/admin/breaking', ...requireEditorialAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listBreakingFromSupabase() });
+        return;
+      }
+      res.json({ items: db.prepare('SELECT * FROM breaking_news ORDER BY priority ASC, id DESC').all() });
+    } catch (err) {
+      console.error('Breaking list error:', err);
+      res.status(500).json({ error: 'ব্রেকিং নিউজ লোড করা যায়নি।' });
     }
-    const r = db
-      .prepare(
-        'INSERT INTO breaking_news (headline, news_slug, external_url, is_active, priority, created_by) VALUES (?, ?, ?, 1, ?, ?)',
-      )
-      .run(headline, newsSlug, externalUrl, priority, req.user!.id);
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
   });
 
-  app.put('/api/admin/breaking/:id', ...requireEditorialAdmin, (req, res) => {
-    const id = Number(req.params.id);
-    const isActive = req.body?.is_active ? 1 : 0;
-    const headline = sanitizePlainText(req.body?.headline, 240);
-    if (headline) {
-      db.prepare('UPDATE breaking_news SET headline = ?, is_active = ? WHERE id = ?').run(headline, isActive, id);
-    } else {
-      db.prepare('UPDATE breaking_news SET is_active = ? WHERE id = ?').run(isActive, id);
+  app.post('/api/admin/breaking', ...requireEditorialAdmin, async (req: AuthRequest, res) => {
+    try {
+      const headline = sanitizePlainText(req.body?.headline, 240);
+      const newsSlug = sanitizePlainText(req.body?.news_slug, 120);
+      const externalUrl = sanitizePlainText(req.body?.external_url, 300);
+      const priority = Number(req.body?.priority || 1);
+      if (!headline) {
+        res.status(400).json({ error: 'ব্রেকিং নিউজের শিরোনাম লিখুন।' });
+        return;
+      }
+      if (isServerSupabaseConfigured()) {
+        const id = await createBreakingInSupabase({
+          headline,
+          news_slug: newsSlug,
+          external_url: externalUrl,
+          priority,
+          user: req.user!,
+        });
+        res.status(201).json({ id });
+        return;
+      }
+      const r = db
+        .prepare(
+          'INSERT INTO breaking_news (headline, news_slug, external_url, is_active, priority, created_by) VALUES (?, ?, ?, 1, ?, ?)',
+        )
+        .run(headline, newsSlug, externalUrl, priority, req.user!.id);
+      res.status(201).json({ id: Number(r.lastInsertRowid) });
+    } catch (err) {
+      console.error('Create breaking error:', err);
+      res.status(500).json({ error: 'ব্রেকিং নিউজ যোগ করা যায়নি।' });
     }
-    res.json({ ok: true });
   });
 
-  app.delete('/api/admin/breaking/:id', ...requireEditorialAdmin, (req, res) => {
-    db.prepare('DELETE FROM breaking_news WHERE id = ?').run(Number(req.params.id));
-    res.json({ ok: true });
+  app.put('/api/admin/breaking/:id', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const isActive = req.body?.is_active ? 1 : 0;
+      const headline = sanitizePlainText(req.body?.headline, 240);
+      if (isServerSupabaseConfigured()) {
+        await updateBreakingInSupabase(id, Boolean(isActive), headline || undefined);
+      } else if (headline) {
+        db.prepare('UPDATE breaking_news SET headline = ?, is_active = ? WHERE id = ?').run(headline, isActive, id);
+      } else {
+        db.prepare('UPDATE breaking_news SET is_active = ? WHERE id = ?').run(isActive, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update breaking error:', err);
+      res.status(500).json({ error: 'ব্রেকিং নিউজ হালনাগাদ করা যায়নি।' });
+    }
+  });
+
+  app.delete('/api/admin/breaking/:id', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (isServerSupabaseConfigured()) {
+        await deleteBreakingInSupabase(id);
+      } else {
+        db.prepare('DELETE FROM breaking_news WHERE id = ?').run(id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete breaking error:', err);
+      res.status(500).json({ error: 'ব্রেকিং নিউজ মুছে ফেলা যায়নি।' });
+    }
   });
 
   // Advertisers CRUD
-  app.get('/api/admin/advertisers', ...requireSystemAdmin, (_req, res) => {
-    const items = db
-      .prepare(
-        `SELECT adv.*,
-                (SELECT COUNT(*) FROM advertisements a WHERE a.advertiser_id = adv.id) as campaigns_count,
-                (SELECT COALESCE(SUM(a.campaign_price), 0) FROM advertisements a WHERE a.advertiser_id = adv.id) as total_spend
-         FROM advertisers adv
-         ORDER BY adv.id DESC`,
-      )
-      .all();
-    res.json({ items });
-  });
-
-  app.post('/api/admin/advertisers', ...requireSystemAdmin, (req, res) => {
-    const name = sanitizePlainText(req.body?.name, 140);
-    const company = sanitizePlainText(req.body?.company, 160);
-    const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
-    const phone = sanitizePlainText(req.body?.phone, 40);
-    const address = sanitizePlainText(req.body?.address, 240);
-    const notes = sanitizePlainText(req.body?.notes, 500);
-    if (!name) {
-      res.status(400).json({ error: 'বিজ্ঞাপনদাতার নাম লিখুন।' });
-      return;
+  app.get('/api/admin/advertisers', ...requireSystemAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listAdvertisersFromSupabase() });
+        return;
+      }
+      const items = db
+        .prepare(
+          `SELECT adv.*,
+                  (SELECT COUNT(*) FROM advertisements a WHERE a.advertiser_id = adv.id) as campaigns_count,
+                  (SELECT COALESCE(SUM(a.campaign_price), 0) FROM advertisements a WHERE a.advertiser_id = adv.id) as total_spend
+           FROM advertisers adv
+           ORDER BY adv.id DESC`,
+        )
+        .all();
+      res.json({ items });
+    } catch (err) {
+      console.error('Advertisers list error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপনদাতা তালিকা লোড করা যায়নি।' });
     }
-    const r = db
-      .prepare(
-        'INSERT INTO advertisers (name, company, email, phone, address, notes, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)',
-      )
-      .run(name, company, email, phone, address, notes);
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
   });
 
-  app.put('/api/admin/advertisers/:id', ...requireSystemAdmin, (req, res) => {
-    const id = Number(req.params.id);
-    const name = sanitizePlainText(req.body?.name, 140);
-    const company = sanitizePlainText(req.body?.company, 160);
-    const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
-    const phone = sanitizePlainText(req.body?.phone, 40);
-    const address = sanitizePlainText(req.body?.address, 240);
-    const notes = sanitizePlainText(req.body?.notes, 500);
-    const isActive = req.body?.is_active === false ? 0 : 1;
-    db.prepare(
-      "UPDATE advertisers SET name = ?, company = ?, email = ?, phone = ?, address = ?, notes = ?, is_active = ?, updated_at = datetime('now') WHERE id = ?",
-    ).run(name, company, email, phone, address, notes, isActive, id);
-    res.json({ ok: true });
+  app.post('/api/admin/advertisers', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const name = sanitizePlainText(req.body?.name, 140);
+      const company = sanitizePlainText(req.body?.company, 160);
+      const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
+      const phone = sanitizePlainText(req.body?.phone, 40);
+      const address = sanitizePlainText(req.body?.address, 240);
+      const notes = sanitizePlainText(req.body?.notes, 500);
+      if (!name) {
+        res.status(400).json({ error: 'বিজ্ঞাপনদাতার নাম লিখুন।' });
+        return;
+      }
+      if (isServerSupabaseConfigured()) {
+        const id = await createAdvertiserInSupabase({ name, company, email, phone, address, notes });
+        res.status(201).json({ id });
+        return;
+      }
+      const r = db
+        .prepare(
+          'INSERT INTO advertisers (name, company, email, phone, address, notes, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)',
+        )
+        .run(name, company, email, phone, address, notes);
+      res.status(201).json({ id: Number(r.lastInsertRowid) });
+    } catch (err) {
+      console.error('Create advertiser error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপনদাতা তৈরি করা যায়নি।' });
+    }
   });
 
-  app.delete('/api/admin/advertisers/:id', ...requireSystemAdmin, (req, res) => {
-    db.prepare('DELETE FROM advertisers WHERE id = ?').run(Number(req.params.id));
-    res.json({ ok: true });
+  app.put('/api/admin/advertisers/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const name = sanitizePlainText(req.body?.name, 140);
+      const company = sanitizePlainText(req.body?.company, 160);
+      const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
+      const phone = sanitizePlainText(req.body?.phone, 40);
+      const address = sanitizePlainText(req.body?.address, 240);
+      const notes = sanitizePlainText(req.body?.notes, 500);
+      const isActive = req.body?.is_active === false ? 0 : 1;
+      if (isServerSupabaseConfigured()) {
+        await updateAdvertiserInSupabase(id, { name, company, email, phone, address, notes, is_active: Boolean(isActive) });
+      } else {
+        db.prepare(
+          "UPDATE advertisers SET name = ?, company = ?, email = ?, phone = ?, address = ?, notes = ?, is_active = ?, updated_at = datetime('now') WHERE id = ?",
+        ).run(name, company, email, phone, address, notes, isActive, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update advertiser error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপনদাতা হালনাগাদ করা যায়নি।' });
+    }
+  });
+
+  app.delete('/api/admin/advertisers/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (isServerSupabaseConfigured()) {
+        await deleteAdvertiserInSupabase(id);
+      } else {
+        db.prepare('DELETE FROM advertisers WHERE id = ?').run(id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete advertiser error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপনদাতা মুছে ফেলা যায়নি।' });
+    }
   });
 
   // Advertisements CRUD & Analytics
@@ -1446,21 +1897,35 @@ export function createApp(): express.Express {
     'footer_banner',
   ]);
 
-  app.get('/api/admin/ads', ...requireSystemAdmin, (_req, res) => {
-    expireEndedAdvertisements();
-    const items = db
-      .prepare(
-        `SELECT a.*, COALESCE(adv.company, adv.name, a.advertiser_name) as resolved_advertiser_name
-         FROM advertisements a
-         LEFT JOIN advertisers adv ON a.advertiser_id = adv.id
-         ORDER BY a.id DESC`,
-      )
-      .all();
-    res.json({ items });
+  app.get('/api/admin/ads', ...requireSystemAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listAdsFromSupabase() });
+        return;
+      }
+      expireEndedAdvertisements();
+      const items = db
+        .prepare(
+          `SELECT a.*, COALESCE(adv.company, adv.name, a.advertiser_name) as resolved_advertiser_name
+           FROM advertisements a
+           LEFT JOIN advertisers adv ON a.advertiser_id = adv.id
+           ORDER BY a.id DESC`,
+        )
+        .all();
+      res.json({ items });
+    } catch (err) {
+      console.error('Ads list error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপন তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.get('/api/admin/ads/analytics', ...requireSystemAdmin, (_req, res) => {
-    expireEndedAdvertisements();
+  app.get('/api/admin/ads/analytics', ...requireSystemAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json(await getAdsAnalyticsFromSupabase());
+        return;
+      }
+      expireEndedAdvertisements();
     const campaigns = db
       .prepare(
         `SELECT a.id, a.title, a.position, a.ad_type, a.advertiser_name, a.campaign_price,
@@ -1529,42 +1994,41 @@ export function createApp(): express.Express {
       )
       .all();
 
-    res.json({
-      summary: {
-        totalCampaigns: campaigns.length,
-        activeCampaigns,
-        totalImpressions,
-        totalClicks,
-        ctr,
-      },
-      campaigns,
-      dailyStats,
-      monthlyStats,
-    });
+      res.json({
+        summary: {
+          totalCampaigns: campaigns.length,
+          activeCampaigns,
+          totalImpressions,
+          totalClicks,
+          ctr,
+        },
+        campaigns,
+        dailyStats,
+        monthlyStats,
+      });
+    } catch (err) {
+      console.error('Ad analytics error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপন পরিসংখ্যান লোড করা যায়নি।' });
+    }
   });
 
-  app.post('/api/admin/ads', ...requireSystemAdmin, (req, res) => {
-    const title = sanitizePlainText(req.body?.title, 160);
-    const position = sanitizePlainText(req.body?.position, 40);
-    const adType = ['image', 'html', 'adsense'].includes(req.body?.ad_type) ? req.body.ad_type : 'image';
-    const advertiserId = Number.isFinite(Number(req.body?.advertiser_id)) && Number(req.body?.advertiser_id) > 0
-      ? Number(req.body.advertiser_id)
-      : null;
-    let advertiserName = sanitizePlainText(req.body?.advertiser_name, 140);
-    if (advertiserId && !advertiserName) {
-      const adv = db.prepare('SELECT name, company FROM advertisers WHERE id = ?').get(advertiserId) as
-        | { name: string; company: string }
-        | undefined;
-      if (adv) advertiserName = adv.company || adv.name;
-    }
-    const imageUrl = sanitizePlainText(req.body?.image_url, 400);
-    const targetUrl = sanitizePlainText(req.body?.target_url, 400);
-    const htmlCode = adType === 'html' ? sanitizeHtmlCreative(String(req.body?.html_code || '')) : '';
-    const adsenseCode = typeof req.body?.adsense_code === 'string' ? req.body.adsense_code.slice(0, 4000) : '';
-    const adsenseSlotId = sanitizePlainText(req.body?.adsense_slot_id, 60);
-    const startDate = sanitizePlainText(req.body?.start_date, 20);
-    const endDate = sanitizePlainText(req.body?.end_date, 20);
-    const campaignPrice = Number.isFinite(Number(req.body?.campaign_price)) ? Math.max(0, Number(req.body.campaign_price)) : 0;
+  app.post('/api/admin/ads', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const title = sanitizePlainText(req.body?.title, 160);
+      const position = sanitizePlainText(req.body?.position, 40);
+      const adType = ['image', 'html', 'adsense'].includes(req.body?.ad_type) ? req.body.ad_type : 'image';
+      const advertiserId = Number.isFinite(Number(req.body?.advertiser_id)) && Number(req.body?.advertiser_id) > 0
+        ? Number(req.body.advertiser_id)
+        : null;
+      let advertiserName = sanitizePlainText(req.body?.advertiser_name, 140);
+      const imageUrl = sanitizePlainText(req.body?.image_url, 400);
+      const targetUrl = sanitizePlainText(req.body?.target_url, 400);
+      const htmlCode = adType === 'html' ? sanitizeHtmlCreative(String(req.body?.html_code || '')) : '';
+      const adsenseCode = typeof req.body?.adsense_code === 'string' ? req.body.adsense_code.slice(0, 4000) : '';
+      const adsenseSlotId = sanitizePlainText(req.body?.adsense_slot_id, 60);
+      const startDate = sanitizePlainText(req.body?.start_date, 20);
+      const endDate = sanitizePlainText(req.body?.end_date, 20);
+      const campaignPrice = Number.isFinite(Number(req.body?.campaign_price)) ? Math.max(0, Number(req.body.campaign_price)) : 0;
 
     if (!title || !VALID_AD_POSITIONS.has(position)) {
       res.status(400).json({ error: 'বিজ্ঞাপনের নাম ও সঠিক অবস্থান নির্বাচন করুন।' });
@@ -1583,6 +2047,35 @@ export function createApp(): express.Express {
     const isExpired = Boolean(endDate && endDate < today);
     const status = isExpired ? 'expired' : 'active';
     const isActive = isExpired ? 0 : 1;
+
+    if (isServerSupabaseConfigured()) {
+      const id = await createAdInSupabase({
+        advertiser_id: advertiserId,
+        advertiser_name: advertiserName,
+        title,
+        position,
+        ad_type: adType,
+        image_url: imageUrl,
+        target_url: targetUrl,
+        html_code: htmlCode,
+        adsense_code: adsenseCode,
+        adsense_slot_id: adsenseSlotId,
+        start_date: startDate,
+        end_date: endDate,
+        campaign_price: campaignPrice,
+        status,
+        is_active: Boolean(isActive),
+      });
+      res.status(201).json({ id });
+      return;
+    }
+
+    if (advertiserId && !advertiserName) {
+      const adv = db.prepare('SELECT name, company FROM advertisers WHERE id = ?').get(advertiserId) as
+        | { name: string; company: string }
+        | undefined;
+      if (adv) advertiserName = adv.company || adv.name;
+    }
 
     const r = db
       .prepare(
@@ -1610,10 +2103,52 @@ export function createApp(): express.Express {
         isActive,
       );
     res.status(201).json({ id: Number(r.lastInsertRowid) });
+    } catch (err) {
+      console.error('Create ad error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপন তৈরি করা যায়নি।' });
+    }
   });
 
-  app.put('/api/admin/ads/:id', ...requireSystemAdmin, (req, res) => {
+  app.put('/api/admin/ads/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
     const id = Number(req.params.id);
+    if (isServerSupabaseConfigured()) {
+      const payload: Record<string, unknown> = {};
+      if (req.body?.title !== undefined) payload['title'] = sanitizePlainText(req.body.title, 160);
+      if (req.body?.position && VALID_AD_POSITIONS.has(String(req.body.position))) {
+        payload['position'] = String(req.body.position);
+      }
+      if (['image', 'html', 'adsense'].includes(req.body?.ad_type)) payload['ad_type'] = req.body.ad_type;
+      if (req.body?.advertiser_id !== undefined) {
+        payload['advertiser_id'] = Number(req.body.advertiser_id) > 0 ? Number(req.body.advertiser_id) : null;
+      }
+      if (req.body?.advertiser_name !== undefined) {
+        payload['advertiser_name'] = sanitizePlainText(req.body.advertiser_name, 140);
+      }
+      if (req.body?.image_url !== undefined) payload['image_url'] = sanitizePlainText(req.body.image_url, 400);
+      if (req.body?.target_url !== undefined) payload['target_url'] = sanitizePlainText(req.body.target_url, 400);
+      if (req.body?.html_code !== undefined) payload['html_code'] = sanitizeHtmlCreative(String(req.body.html_code || ''));
+      if (req.body?.adsense_slot_id !== undefined) payload['adsense_slot_id'] = sanitizePlainText(req.body.adsense_slot_id, 60);
+      if (req.body?.start_date !== undefined) payload['start_date'] = sanitizePlainText(req.body.start_date, 20);
+      if (req.body?.end_date !== undefined) payload['end_date'] = sanitizePlainText(req.body.end_date, 20);
+      if (req.body?.campaign_price !== undefined && Number.isFinite(Number(req.body.campaign_price))) {
+        payload['campaign_price'] = Math.max(0, Number(req.body.campaign_price));
+      }
+      if (['active', 'paused', 'expired', 'disabled'].includes(req.body?.status)) {
+        payload['status'] = req.body.status;
+        payload['is_active'] = req.body.status === 'active';
+      } else if (req.body?.is_active !== undefined) {
+        payload['status'] = req.body.is_active ? 'active' : 'paused';
+        payload['is_active'] = Boolean(req.body.is_active);
+      }
+      const result = await updateAdInSupabase(id, payload);
+      if (!result.ok) {
+        res.status(result.statusCode).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true });
+      return;
+    }
     const existing = db.prepare('SELECT * FROM advertisements WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
@@ -1706,87 +2241,183 @@ export function createApp(): express.Express {
       id,
     );
     res.json({ ok: true });
+    } catch (err) {
+      console.error('Update ad error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপন হালনাগাদ করা যায়নি।' });
+    }
   });
 
-  app.delete('/api/admin/ads/:id', ...requireSystemAdmin, (req, res) => {
-    db.prepare('DELETE FROM advertisements WHERE id = ?').run(Number(req.params.id));
-    res.json({ ok: true });
+  app.delete('/api/admin/ads/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (isServerSupabaseConfigured()) {
+        await deleteAdInSupabase(id);
+      } else {
+        db.prepare('DELETE FROM advertisements WHERE id = ?').run(id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete ad error:', err);
+      res.status(500).json({ error: 'বিজ্ঞাপন মুছে ফেলা যায়নি।' });
+    }
   });
 
   // Reporters CRUD
-  app.get('/api/admin/reporters', ...requireEditorialAdmin, (_req, res) => {
-    const items = db
-      .prepare(
-        `SELECT r.*, u.email as user_email, u.role as user_role, u.status as user_status,
-                (SELECT COUNT(*) FROM news n WHERE n.reporter_id = r.id) as articles_count
-         FROM reporters r
-         LEFT JOIN users u ON r.user_id = u.id
-         ORDER BY r.id DESC`,
-      )
-      .all();
-    res.json({ items });
+  app.get('/api/admin/reporters', ...requireEditorialAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listReportersFromSupabase() });
+        return;
+      }
+      const items = db
+        .prepare(
+          `SELECT r.*, u.email as user_email, u.role as user_role, u.status as user_status,
+                  (SELECT COUNT(*) FROM news n WHERE n.reporter_id = r.id) as articles_count
+           FROM reporters r
+           LEFT JOIN users u ON r.user_id = u.id
+           ORDER BY r.id DESC`,
+        )
+        .all();
+      res.json({ items });
+    } catch (err) {
+      console.error('Reporters list error:', err);
+      res.status(500).json({ error: 'প্রতিবেদক তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.put('/api/admin/reporters/:id', ...requireSystemAdmin, (req, res) => {
-    const id = Number(req.params.id);
-    const name = sanitizePlainText(req.body?.name, 120);
-    const designation = sanitizePlainText(req.body?.designation, 120);
-    const beatLocation = sanitizePlainText(req.body?.beat_location, 120);
-    const phone = sanitizePlainText(req.body?.phone, 40);
-    const bio = sanitizePlainText(req.body?.bio, 400);
-    const isActive = req.body?.is_active === false ? 0 : 1;
-    db.prepare(
-      'UPDATE reporters SET name = ?, designation = ?, beat_location = ?, phone = ?, bio = ?, is_active = ? WHERE id = ?',
-    ).run(name, designation, beatLocation, phone, bio, isActive, id);
-    res.json({ ok: true });
+  app.put('/api/admin/reporters/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const name = sanitizePlainText(req.body?.name, 120);
+      const designation = sanitizePlainText(req.body?.designation, 120);
+      const beatLocation = sanitizePlainText(req.body?.beat_location, 120);
+      const phone = sanitizePlainText(req.body?.phone, 40);
+      const bio = sanitizePlainText(req.body?.bio, 400);
+      const isActive = req.body?.is_active === false ? 0 : 1;
+      if (isServerSupabaseConfigured()) {
+        await updateReporterInSupabase(id, {
+          name,
+          designation,
+          beat_location: beatLocation,
+          phone,
+          bio,
+          is_active: Boolean(isActive),
+        });
+      } else {
+        db.prepare(
+          'UPDATE reporters SET name = ?, designation = ?, beat_location = ?, phone = ?, bio = ?, is_active = ? WHERE id = ?',
+        ).run(name, designation, beatLocation, phone, bio, isActive, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update reporter error:', err);
+      res.status(500).json({ error: 'প্রতিবেদকের তথ্য হালনাগাদ করা যায়নি।' });
+    }
   });
 
   // Comments Moderation
-  app.get('/api/admin/comments', ...requireEditorialAdmin, (_req, res) => {
-    const items = db
-      .prepare(
-        `SELECT cm.*, n.title as news_title, n.slug as news_slug
-         FROM comments cm
-         JOIN news n ON cm.news_id = n.id
-         ORDER BY cm.created_at DESC LIMIT 200`,
-      )
-      .all();
-    res.json({ items });
+  app.get('/api/admin/comments', ...requireEditorialAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listCommentsFromSupabase() });
+        return;
+      }
+      const items = db
+        .prepare(
+          `SELECT cm.*, n.title as news_title, n.slug as news_slug
+           FROM comments cm
+           JOIN news n ON cm.news_id = n.id
+           ORDER BY cm.created_at DESC LIMIT 200`,
+        )
+        .all();
+      res.json({ items });
+    } catch (err) {
+      console.error('Comments list error:', err);
+      res.status(500).json({ error: 'মন্তব্য তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.put('/api/admin/comments/:id', ...requireEditorialAdmin, (req, res) => {
-    const status = ['approved', 'rejected', 'pending'].includes(req.body?.status)
-      ? req.body.status
-      : 'approved';
-    db.prepare('UPDATE comments SET status = ? WHERE id = ?').run(status, Number(req.params.id));
-    res.json({ ok: true });
+  app.put('/api/admin/comments/:id', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const status = ['approved', 'rejected', 'pending'].includes(req.body?.status)
+        ? req.body.status
+        : 'approved';
+      if (isServerSupabaseConfigured()) {
+        await updateCommentInSupabase(id, status);
+      } else {
+        db.prepare('UPDATE comments SET status = ? WHERE id = ?').run(status, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update comment error:', err);
+      res.status(500).json({ error: 'মন্তব্য হালনাগাদ করা যায়নি।' });
+    }
   });
 
-  app.delete('/api/admin/comments/:id', ...requireEditorialAdmin, (req, res) => {
-    db.prepare('DELETE FROM comments WHERE id = ?').run(Number(req.params.id));
-    res.json({ ok: true });
+  app.delete('/api/admin/comments/:id', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (isServerSupabaseConfigured()) {
+        await deleteCommentInSupabase(id);
+      } else {
+        db.prepare('DELETE FROM comments WHERE id = ?').run(id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete comment error:', err);
+      res.status(500).json({ error: 'মন্তব্য মুছে ফেলা যায়নি।' });
+    }
   });
 
   // Media Gallery
-  app.get('/api/admin/media', ...requireEditorialAdmin, (_req, res) => {
-    res.json({ items: db.prepare('SELECT * FROM media_gallery ORDER BY created_at DESC LIMIT 200').all() });
+  app.get('/api/admin/media', ...requireEditorialAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json({ items: await listMediaFromSupabase() });
+        return;
+      }
+      res.json({ items: db.prepare('SELECT * FROM media_gallery ORDER BY created_at DESC LIMIT 200').all() });
+    } catch (err) {
+      console.error('Media list error:', err);
+      res.status(500).json({ error: 'মিডিয়া তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.delete('/api/admin/media/:id', ...requireEditorialAdmin, (req, res) => {
-    db.prepare('DELETE FROM media_gallery WHERE id = ?').run(Number(req.params.id));
-    res.json({ ok: true });
+  app.delete('/api/admin/media/:id', ...requireEditorialAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (isServerSupabaseConfigured()) {
+        await deleteMediaInSupabase(id);
+      } else {
+        db.prepare('DELETE FROM media_gallery WHERE id = ?').run(id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete media error:', err);
+      res.status(500).json({ error: 'মিডিয়া মুছে ফেলা যায়নি।' });
+    }
   });
 
   // Users & Reporters Management
-  app.get('/api/admin/users', ...requireSystemAdmin, (_req, res) => {
-    const users = db
-      .prepare('SELECT id, email, full_name, role, status, avatar_url, created_at FROM users ORDER BY id ASC')
-      .all();
-    const reporters = db.prepare('SELECT * FROM reporters ORDER BY id DESC').all();
-    res.json({ users, reporters });
+  app.get('/api/admin/users', ...requireSystemAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json(await listUsersAndReportersFromSupabase());
+        return;
+      }
+      const users = db
+        .prepare('SELECT id, email, full_name, role, status, avatar_url, created_at FROM users ORDER BY id ASC')
+        .all();
+      const reporters = db.prepare('SELECT * FROM reporters ORDER BY id DESC').all();
+      res.json({ users, reporters });
+    } catch (err) {
+      console.error('Users list error:', err);
+      res.status(500).json({ error: 'ব্যবহারকারী তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.post('/api/admin/users', ...requireSystemAdmin, (req: AuthRequest, res) => {
+  app.post('/api/admin/users', ...requireSystemAdmin, async (req: AuthRequest, res) => {
     try {
       const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
       const fullName = sanitizePlainText(req.body?.full_name, 120);
@@ -1804,6 +2435,24 @@ export function createApp(): express.Express {
       }
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !fullName || password.length < 8) {
         res.status(400).json({ error: 'সঠিক নাম, ইমেইল এবং কমপক্ষে ৮ অক্ষরের পাসওয়ার্ড দিন।' });
+        return;
+      }
+
+      if (isServerSupabaseConfigured()) {
+        const result = await createUserInSupabase({
+          email,
+          full_name: fullName,
+          password,
+          role,
+          designation,
+          beat_location: beatLocation,
+          phone,
+        });
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.status(201).json({ id: result.id });
         return;
       }
 
@@ -1831,37 +2480,52 @@ export function createApp(): express.Express {
     }
   });
 
-  app.put('/api/admin/users/:id', ...requireSystemAdmin, (req: AuthRequest, res) => {
-    const id = Number(req.params.id);
-    const role = ['super_admin', 'admin', 'editor', 'reporter'].includes(req.body?.role)
-      ? req.body.role
-      : undefined;
-    const status = ['active', 'suspended'].includes(req.body?.status) ? req.body.status : undefined;
+  app.put('/api/admin/users/:id', ...requireSystemAdmin, async (req: AuthRequest, res) => {
+    try {
+      const rawId = String(req.params.id || '').trim();
+      const role = ['super_admin', 'admin', 'editor', 'reporter'].includes(req.body?.role)
+        ? (req.body.role as UserRole)
+        : undefined;
+      const status = ['active', 'suspended'].includes(req.body?.status) ? req.body.status : undefined;
 
-    if (id === req.user!.id && status === 'suspended') {
-      res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত করা যাবে না।' });
-      return;
+      if (role === 'super_admin' && req.user!.role !== 'super_admin') {
+        res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য কাউকে সুপার অ্যাডমিন করতে পারেন।' });
+        return;
+      }
+
+      if (isServerSupabaseConfigured()) {
+        const ownSbUser = await findSupabaseUserByEmail(req.user!.email);
+        if (ownSbUser && ownSbUser.id === rawId && status === 'suspended') {
+          res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত করা যাবে না।' });
+          return;
+        }
+        await updateUserInSupabase(rawId, { role, status });
+        res.json({ ok: true });
+        return;
+      }
+
+      const id = Number(rawId);
+      if (id === req.user!.id && status === 'suspended') {
+        res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত করা যাবে না।' });
+        return;
+      }
+      if (role) {
+        db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?").run(role, id);
+      }
+      if (status) {
+        db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update user error:', err);
+      res.status(500).json({ error: 'ব্যবহারকারীর তথ্য হালনাগাদ করা যায়নি।' });
     }
-    if (role === 'super_admin' && req.user!.role !== 'super_admin') {
-      res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য কাউকে সুপার অ্যাডমিন করতে পারেন।' });
-      return;
-    }
-    if (role) {
-      db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?").run(role, id);
-    }
-    if (status) {
-      db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
-    }
-    res.json({ ok: true });
   });
 
   // Site Settings & Social Links
-  app.put('/api/admin/settings', ...requireSystemAdmin, (req, res) => {
-    const settings = req.body?.settings as Record<string, unknown> | undefined;
-    if (settings && typeof settings === 'object') {
-      const upsert = db.prepare(
-        "INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
-      );
+  app.put('/api/admin/settings', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const settings = req.body?.settings as Record<string, unknown> | undefined;
       const htmlKeys = new Set([
         'about_html',
         'privacy_html',
@@ -1869,38 +2533,88 @@ export function createApp(): express.Express {
         'editorial_policy_html',
         'advertise_html',
       ]);
-      for (const [k, v] of Object.entries(settings)) {
-        if (typeof v !== 'string') continue;
-        const safeVal = htmlKeys.has(k) ? sanitizeRichHtml(v) : sanitizePlainText(v, 1000);
-        upsert.run(sanitizePlainText(k, 80), safeVal);
-      }
-    }
-
-    const socialLinks = req.body?.socialLinks as
-      | Array<{ id: number; url: string; is_active: boolean | number }>
-      | undefined;
-    if (Array.isArray(socialLinks)) {
-      const updateSocial = db.prepare('UPDATE social_links SET url = ?, is_active = ? WHERE id = ?');
-      for (const s of socialLinks) {
-        if (!s.url || isValidSafeUrl(s.url, false)) {
-          updateSocial.run(sanitizePlainText(s.url, 300), s.is_active ? 1 : 0, Number(s.id));
+      const sanitizedEntries: Array<{ key: string; value: string }> = [];
+      if (settings && typeof settings === 'object') {
+        for (const [k, v] of Object.entries(settings)) {
+          if (typeof v !== 'string') continue;
+          const safeVal = htmlKeys.has(k) ? sanitizeRichHtml(v) : sanitizePlainText(v, 1000);
+          sanitizedEntries.push({ key: sanitizePlainText(k, 80), value: safeVal });
         }
       }
+
+      const socialLinks = req.body?.socialLinks as
+        | Array<{ id: number; url: string; is_active: boolean | number }>
+        | undefined;
+      const safeSocials: Array<{ id: number; url: string; is_active: boolean }> = [];
+      if (Array.isArray(socialLinks)) {
+        for (const s of socialLinks) {
+          if (!s.url || isValidSafeUrl(s.url, false)) {
+            safeSocials.push({
+              id: Number(s.id),
+              url: sanitizePlainText(s.url, 300),
+              is_active: Boolean(s.is_active),
+            });
+          }
+        }
+      }
+
+      if (isServerSupabaseConfigured()) {
+        const updatedSettings = await upsertSupabaseSettings(sanitizedEntries, safeSocials);
+        res.json({ settings: updatedSettings });
+        return;
+      }
+
+      if (sanitizedEntries.length > 0) {
+        const upsert = db.prepare(
+          "INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+        );
+        for (const entry of sanitizedEntries) {
+          upsert.run(entry.key, entry.value);
+        }
+      }
+      if (safeSocials.length > 0) {
+        const updateSocial = db.prepare('UPDATE social_links SET url = ?, is_active = ? WHERE id = ?');
+        for (const s of safeSocials) {
+          updateSocial.run(s.url, s.is_active ? 1 : 0, s.id);
+        }
+      }
+
+      res.json({ settings: getAllSettingsMap() });
+    } catch (err) {
+      console.error('Update settings error:', err);
+      res.status(500).json({ error: 'সেটিংস সংরক্ষণ করা যায়নি।' });
     }
-
-    res.json({ settings: getAllSettingsMap() });
   });
 
-  app.get('/api/admin/inbox', ...requireSystemAdmin, (_req, res) => {
-    const messages = db.prepare('SELECT * FROM contact_messages ORDER BY created_at DESC LIMIT 200').all();
-    const subscribers = db.prepare('SELECT * FROM newsletter_subscribers ORDER BY subscribed_at DESC LIMIT 500').all();
-    res.json({ messages, subscribers });
+  app.get('/api/admin/inbox', ...requireSystemAdmin, async (_req, res) => {
+    try {
+      if (isServerSupabaseConfigured()) {
+        res.json(await getInboxFromSupabase());
+        return;
+      }
+      const messages = db.prepare('SELECT * FROM contact_messages ORDER BY created_at DESC LIMIT 200').all();
+      const subscribers = db.prepare('SELECT * FROM newsletter_subscribers ORDER BY subscribed_at DESC LIMIT 500').all();
+      res.json({ messages, subscribers });
+    } catch (err) {
+      console.error('Inbox error:', err);
+      res.status(500).json({ error: 'বার্তা তালিকা লোড করা যায়নি।' });
+    }
   });
 
-  app.put('/api/admin/messages/:id', ...requireSystemAdmin, (req, res) => {
-    const status = ['unread', 'read', 'replied'].includes(req.body?.status) ? req.body.status : 'read';
-    db.prepare('UPDATE contact_messages SET status = ? WHERE id = ?').run(status, Number(req.params.id));
-    res.json({ ok: true });
+  app.put('/api/admin/messages/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const status = ['unread', 'read', 'replied'].includes(req.body?.status) ? req.body.status : 'read';
+      if (isServerSupabaseConfigured()) {
+        await updateMessageStatusInSupabase(id, status);
+      } else {
+        db.prepare('UPDATE contact_messages SET status = ? WHERE id = ?').run(status, id);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update message error:', err);
+      res.status(500).json({ error: 'বার্তার অবস্থা হালনাগাদ করা যায়নি।' });
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -1914,45 +2628,68 @@ export function createApp(): express.Express {
     );
   });
 
-  app.get('/sitemap.xml', (req, res) => {
-    promoteScheduledNews();
-    const baseUrl = getBaseUrl(req);
-    const categories = db.prepare('SELECT slug FROM categories WHERE is_active = 1').all() as Array<{ slug: string }>;
-    const articles = db
-      .prepare(
-        "SELECT slug, updated_at, published_at FROM news WHERE status = 'published' ORDER BY published_at DESC LIMIT 1000",
-      )
-      .all() as Array<{ slug: string; updated_at: string; published_at: string }>;
+  app.get('/sitemap.xml', async (req, res) => {
+    try {
+      const baseUrl = getBaseUrl(req);
+      let categories: Array<{ slug: string }> = [];
+      let articles: Array<{ slug: string; updated_at: string; published_at: string }> = [];
 
-    const staticPaths = [
-      '',
-      '/about',
-      '/contact',
-      '/privacy-policy',
-      '/terms',
-      '/editorial-policy',
-      '/advertise',
-      '/gallery',
-      '/photo-gallery',
-      '/video-gallery',
-      '/archive',
-      '/reporter-registration',
-    ];
-    const urls: string[] = [];
+      if (isServerSupabaseConfigured()) {
+        const data = await getSitemapDataFromSupabase();
+        categories = data.categories;
+        articles = data.articles;
+      } else {
+        promoteScheduledNews();
+        categories = db.prepare('SELECT slug FROM categories WHERE is_active = 1').all() as Array<{ slug: string }>;
+        articles = db
+          .prepare(
+            "SELECT slug, updated_at, published_at FROM news WHERE status = 'published' ORDER BY published_at DESC LIMIT 1000",
+          )
+          .all() as Array<{ slug: string; updated_at: string; published_at: string }>;
+      }
 
-    for (const p of staticPaths) {
-      urls.push(`<url><loc>${baseUrl}${p}</loc><changefreq>daily</changefreq><priority>${p === '' ? '1.0' : '0.6'}</priority></url>`);
-    }
-    for (const c of categories) {
-      urls.push(`<url><loc>${baseUrl}/category/${encodeURIComponent(c.slug)}</loc><changefreq>hourly</changefreq><priority>0.8</priority></url>`);
-    }
-    for (const a of articles) {
-      const lastmod = (a.updated_at || a.published_at || new Date().toISOString()).slice(0, 10);
-      urls.push(`<url><loc>${baseUrl}/news/${encodeURIComponent(a.slug)}</loc><lastmod>${lastmod}</lastmod><changefreq>weekly</changefreq><priority>0.9</priority></url>`);
-    }
+      const escapeXml = (s: string) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>`;
-    res.type('application/xml').send(xml);
+      const staticPaths = [
+        '',
+        '/about',
+        '/contact',
+        '/privacy-policy',
+        '/terms',
+        '/editorial-policy',
+        '/advertise',
+        '/gallery',
+        '/photo-gallery',
+        '/video-gallery',
+        '/archive',
+        '/reporter-registration',
+      ];
+      const urls: string[] = [];
+
+      for (const p of staticPaths) {
+        urls.push(
+          `<url><loc>${escapeXml(baseUrl + p)}</loc><changefreq>daily</changefreq><priority>${p === '' ? '1.0' : '0.6'}</priority></url>`,
+        );
+      }
+      for (const c of categories) {
+        urls.push(
+          `<url><loc>${escapeXml(`${baseUrl}/category/${encodeURIComponent(c.slug)}`)}</loc><changefreq>hourly</changefreq><priority>0.8</priority></url>`,
+        );
+      }
+      for (const a of articles) {
+        const lastmod = escapeXml((a.updated_at || a.published_at || new Date().toISOString()).slice(0, 10));
+        urls.push(
+          `<url><loc>${escapeXml(`${baseUrl}/news/${encodeURIComponent(a.slug)}`)}</loc><lastmod>${lastmod}</lastmod><changefreq>weekly</changefreq><priority>0.9</priority></url>`,
+        );
+      }
+
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>`;
+      res.type('application/xml').send(xml);
+    } catch (err) {
+      console.error('Sitemap error:', err);
+      res.status(500).type('text/plain').send('Sitemap generation failed');
+    }
   });
 
   // Always return JSON for unknown /api/* routes instead of plain text/HTML 404

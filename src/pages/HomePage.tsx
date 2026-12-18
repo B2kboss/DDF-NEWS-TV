@@ -42,9 +42,9 @@ export function HomePage({ onNavigate }: HomePageProps) {
       setLoading(true);
       try {
         const [latestRes, popRes, galRes] = await Promise.all([
-          fetch('/api/public/news?limit=50&sort=latest'),
-          fetch('/api/public/news?limit=8&sort=popular'),
-          fetch('/api/public/gallery'),
+          fetch('/api/public/news?limit=50&sort=latest', { cache: 'no-store' }),
+          fetch('/api/public/news?limit=8&sort=popular', { cache: 'no-store' }),
+          fetch('/api/public/gallery', { cache: 'no-store' }),
         ]);
         if (!active) return;
         if (latestRes.ok) {
