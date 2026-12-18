@@ -18,6 +18,7 @@ import {
   requireAuth,
   requireRole,
   setSessionCookie,
+  syncSupabaseUserToLocalDb,
   TOKEN_TTL_MS,
   verifyEnvAdminPasscode,
   verifyPassword,
@@ -33,7 +34,7 @@ import {
   sanitizeRichHtml,
   validateImageMagicBytes,
 } from './sanitize.ts';
-import { uploadBufferToSupabaseStorage } from './supabaseAdmin.ts';
+import { createEphemeralSupabaseAuthClient, uploadBufferToSupabaseStorage } from './supabaseAdmin.ts';
 
 if (fs.existsSync(path.resolve(process.cwd(), '.env'))) {
   dotenv.config({ quiet: true });
@@ -181,7 +182,7 @@ export function createApp(): express.Express {
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     try {
       const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -204,28 +205,54 @@ export function createApp(): express.Express {
           }
         | undefined;
 
-      if (!row || !verifyPassword(password, row.password_hash)) {
-        res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
-        return;
-      }
-      if (row.status !== 'active') {
-        res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
+      if (row && verifyPassword(password, row.password_hash)) {
+        if (row.status !== 'active') {
+          res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
+          return;
+        }
+        const token = issueSessionToken(row.id, row.role, row.email, row.full_name);
+        setSessionCookie(req, res, token);
+        res.json({
+          token,
+          user: {
+            id: row.id,
+            email: row.email,
+            full_name: row.full_name,
+            role: row.role,
+            status: row.status,
+            avatar_url: row.avatar_url,
+          },
+        });
         return;
       }
 
-      const token = issueSessionToken(row.id, row.role, row.email, row.full_name);
-      setSessionCookie(req, res, token);
-      res.json({
-        token,
-        user: {
-          id: row.id,
-          email: row.email,
-          full_name: row.full_name,
-          role: row.role,
-          status: row.status,
-          avatar_url: row.avatar_url,
-        },
-      });
+      // Optional fallback: verify credentials directly against Supabase Auth
+      const supabaseClient = createEphemeralSupabaseAuthClient();
+      if (supabaseClient) {
+        const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+        if (!error && data?.user) {
+          const syncedUser = await syncSupabaseUserToLocalDb(data.user);
+          if (!syncedUser) {
+            res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে বা অনুমোদিত নয়।' });
+            return;
+          }
+          if (syncedUser.status !== 'active') {
+            res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
+            return;
+          }
+          const token = issueSessionToken(
+            syncedUser.id,
+            syncedUser.role,
+            syncedUser.email,
+            syncedUser.full_name,
+          );
+          setSessionCookie(req, res, token);
+          res.json({ token, user: syncedUser });
+          return;
+        }
+      }
+
+      res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
     } catch (err) {
       console.error('Login error:', err);
       res.status(500).json({ error: 'লগইন সম্পন্ন করা যায়নি।' });

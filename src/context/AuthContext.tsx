@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { parseJsonResponse } from '../lib/safeJson.ts';
+import { isSupabaseConfigured, supabaseClient } from '../lib/supabase.ts';
 import type { AuthUser, NotificationItem, Reporter } from '../types/news.ts';
 
 interface AuthContextValue {
@@ -111,17 +112,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (meData.token) {
           setToken(meData.token);
         }
+      } else if (isSupabaseConfigured && supabaseClient) {
+        const { data } = await supabaseClient.auth.getSession();
+        const sbAccessToken = data.session?.access_token;
+        if (sbAccessToken) {
+          await fetchMeWithToken(sbAccessToken);
+        }
       }
     } catch {
       // ignore transient error
     } finally {
       setLoading(false);
     }
-  }, [setToken]);
+  }, [fetchMeWithToken, setToken]);
 
   useEffect(() => {
     checkAuthStatus();
   }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabaseClient) return;
+    const { data } = supabaseClient.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        const accessToken = session?.access_token;
+        if (accessToken) {
+          void fetchMeWithToken(accessToken);
+        }
+      } else if (event === 'SIGNED_OUT') {
+        if (!tokenRef.current) {
+          clearSession();
+        }
+      }
+    });
+    return () => {
+      data.subscription.unsubscribe();
+    };
+  }, [clearSession, fetchMeWithToken]);
 
   const authFetch = useCallback(
     async (input: string, init: RequestInit = {}): Promise<Response> => {
@@ -223,6 +249,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
     } catch {
       // ignore network error during logout
+    }
+    if (isSupabaseConfigured && supabaseClient) {
+      try {
+        await supabaseClient.auth.signOut();
+      } catch {
+        // ignore Supabase sign-out error
+      }
     }
     clearSession();
   };
