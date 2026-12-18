@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { seedDemoDataIfNeeded } from './seedDemo.ts';
 
 const isServerless = Boolean(
   process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME'],
@@ -326,7 +325,6 @@ export function initializeDatabase(): void {
   }
 
   seedStructuralDefaults();
-  seedDemoDataIfNeeded();
 }
 
 function seedStructuralDefaults(): void {
