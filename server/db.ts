@@ -17,7 +17,11 @@ if (!fs.existsSync(DATA_DIR)) {
 const DB_PATH = path.join(DATA_DIR, 'ddf_news.db');
 export const db = new DatabaseSync(DB_PATH);
 
-db.exec('PRAGMA journal_mode = WAL;');
+try {
+  db.exec('PRAGMA journal_mode = WAL;');
+} catch {
+  // Fallback to default journal mode if WAL is unsupported in serverless /tmp
+}
 db.exec('PRAGMA foreign_keys = ON;');
 
 export function initializeDatabase(): void {

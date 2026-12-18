@@ -32,7 +32,9 @@ import {
 } from './sanitize.ts';
 import { uploadBufferToSupabaseStorage } from './supabaseAdmin.ts';
 
-dotenv.config();
+if (fs.existsSync(path.resolve(process.cwd(), '.env'))) {
+  dotenv.config({ quiet: true });
+}
 
 let initialized = false;
 function ensureInitialized(): void {
@@ -248,22 +250,35 @@ export function createApp(): express.Express {
 
       if (!adminUser) {
         const randomPass = hashPassword(crypto.randomBytes(24).toString('hex'));
-        const insert = db
+        const row = db
           .prepare(
-            "INSERT INTO users (email, password_hash, full_name, role, status) VALUES (?, ?, ?, 'super_admin', 'active')",
+            "INSERT INTO users (email, password_hash, full_name, role, status) VALUES (?, ?, ?, 'super_admin', 'active') ON CONFLICT(email) DO UPDATE SET role = 'super_admin', status = 'active' RETURNING id, email, full_name, role, status, avatar_url",
           )
-          .run('editor@ddfnews.com', randomPass, 'প্রধান সম্পাদক');
-        const userId = Number(insert.lastInsertRowid);
-        db.prepare('INSERT INTO reporters (user_id, name, designation, beat_location, email) VALUES (?, ?, ?, ?, ?)').run(
-          userId,
-          'প্রধান সম্পাদক',
-          'প্রধান সম্পাদক',
-          'বাংলাদেশ',
-          'editor@ddfnews.com',
-        );
-        adminUser = db
-          .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE id = ?')
-          .get(userId) as typeof adminUser;
+          .get('editor@ddfnews.com', randomPass, 'প্রধান সম্পাদক') as
+          | {
+              id: number;
+              email: string;
+              full_name: string;
+              role: UserRole;
+              status: string;
+              avatar_url: string;
+            }
+          | undefined;
+        if (row) {
+          const existingRep = db
+            .prepare('SELECT id FROM reporters WHERE user_id = ? LIMIT 1')
+            .get(row.id);
+          if (!existingRep) {
+            db.prepare('INSERT INTO reporters (user_id, name, designation, beat_location, email) VALUES (?, ?, ?, ?, ?)').run(
+              row.id,
+              row.full_name,
+              'প্রধান সম্পাদক',
+              'বাংলাদেশ',
+              row.email,
+            );
+          }
+          adminUser = row;
+        }
       }
 
       if (!adminUser) {
@@ -1864,6 +1879,21 @@ export function createApp(): express.Express {
   // Always return JSON for unknown /api/* routes instead of plain text/HTML 404
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API এন্ডপয়েন্ট পাওয়া যায়নি।' });
+  });
+
+  // Global JSON error handler so malformed JSON / multer / runtime errors never emit HTML 500
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled Express error:', err);
+    if (res.headersSent) return;
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'অবৈধ JSON রিকোয়েস্ট।' });
+      return;
+    }
+    const status =
+      typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    res.status(status).json({ error: 'সার্ভারে একটি ত্রুটি ঘটেছে।' });
   });
 
   return app;

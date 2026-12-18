@@ -21,14 +21,26 @@ const isServerless = Boolean(
   process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME'],
 );
 
-// Per security rules: read process.env with an in-memory randomBytes fallback (never hardcoded secret)
-const envAuthSecret = (process.env['AUTH_SECRET'] || '').trim();
-const envAdminPasscode = (process.env['ADMIN_PASSCODE'] || '').trim();
-const SIGNING_SECRET =
-  envAuthSecret ||
-  (envAdminPasscode
-    ? crypto.createHmac('sha256', 'ddf-news-session-key').update(envAdminPasscode).digest('hex')
-    : crypto.randomBytes(32).toString('hex'));
+const VALID_ROLES = new Set<UserRole>(['super_admin', 'admin', 'editor', 'reporter']);
+let ephemeralFallbackSecret: string | null = null;
+
+// Per security rules: read process.env lazily with an in-memory randomBytes fallback (never hardcoded secret)
+function getSigningSecret(): string {
+  const envAuthSecret = (process.env['AUTH_SECRET'] || '').trim();
+  if (envAuthSecret) return envAuthSecret;
+  const envAdminPasscode = (process.env['ADMIN_PASSCODE'] || '').trim();
+  if (envAdminPasscode) {
+    return crypto
+      .createHmac('sha256', 'ddf-news-session-key')
+      .update(envAdminPasscode)
+      .digest('hex');
+  }
+  if (!ephemeralFallbackSecret) {
+    ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralFallbackSecret;
+}
+
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 export function hashPassword(password: string): string {
@@ -73,7 +85,7 @@ export function issueSessionToken(
     }),
   ).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', SIGNING_SECRET)
+    .createHmac('sha256', getSigningSecret())
     .update(payload)
     .digest('base64url');
   return `${payload}.${sig}`;
@@ -87,7 +99,7 @@ export function verifySessionToken(
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
   const expectedSig = crypto
-    .createHmac('sha256', SIGNING_SECRET)
+    .createHmac('sha256', getSigningSecret())
     .update(payload)
     .digest('base64url');
   const a = Buffer.from(sig);
@@ -101,7 +113,9 @@ export function verifySessionToken(
       full_name?: string;
       exp: number;
     };
-    if (!parsed.sub || !parsed.exp || parsed.exp < Date.now()) return null;
+    if (!parsed.sub || !parsed.exp || parsed.exp < Date.now() || !VALID_ROLES.has(parsed.role)) {
+      return null;
+    }
     return {
       sub: parsed.sub,
       role: parsed.role,

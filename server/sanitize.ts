@@ -1,72 +1,136 @@
 import crypto from 'node:crypto';
-import sanitizeHtml from 'sanitize-html';
+import xssDefault from 'xss';
+
+const xssLib = xssDefault as unknown as typeof import('xss');
+const { FilterXSS, escapeAttrValue, safeAttrValue } = xssLib;
+
+function isSafeScheme(url: string, allowMailto: boolean): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('//')) return false;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (allowMailto && /^mailto:/i.test(trimmed)) return true;
+  return false;
+}
+
+const richHtmlSanitizer = new FilterXSS({
+  whiteList: {
+    h1: [],
+    h2: [],
+    h3: [],
+    h4: [],
+    p: [],
+    br: [],
+    hr: [],
+    strong: [],
+    b: [],
+    em: [],
+    i: [],
+    u: [],
+    s: [],
+    blockquote: [],
+    ul: [],
+    ol: [],
+    li: [],
+    a: ['href', 'target', 'rel'],
+    img: ['src', 'alt', 'title', 'width', 'height'],
+    figure: [],
+    figcaption: [],
+  },
+  stripIgnoreTag: true,
+  stripIgnoreTagBody: ['script', 'style', 'iframe', 'object', 'embed'],
+  onTagAttr(tag, name, value) {
+    if (tag === 'a') {
+      if (name === 'href') {
+        return isSafeScheme(value, true) ? `href="${escapeAttrValue(value.trim())}"` : '';
+      }
+      if (name === 'target') {
+        return value === '_blank' ? 'target="_blank"' : 'target="_self"';
+      }
+      if (name === 'rel') {
+        return 'rel="noopener noreferrer"';
+      }
+    }
+    if (tag === 'img' && name === 'src') {
+      return isSafeScheme(value, false) ? `src="${escapeAttrValue(value.trim())}"` : '';
+    }
+    return undefined;
+  },
+});
+
+const creativeHtmlSanitizer = new FilterXSS({
+  whiteList: {
+    div: ['class', 'style'],
+    span: ['class', 'style'],
+    p: ['class', 'style'],
+    h1: ['class', 'style'],
+    h2: ['class', 'style'],
+    h3: ['class', 'style'],
+    h4: ['class', 'style'],
+    strong: [],
+    b: [],
+    em: [],
+    i: [],
+    br: [],
+    small: [],
+    figure: [],
+    figcaption: [],
+    picture: [],
+    source: ['srcset', 'media', 'type'],
+    a: ['href', 'target', 'rel', 'class', 'style'],
+    img: ['src', 'alt', 'title', 'width', 'height', 'class', 'style'],
+  },
+  css: {
+    whiteList: {
+      background: true,
+      'background-color': true,
+      color: true,
+      padding: true,
+      margin: true,
+      'margin-top': true,
+      'margin-bottom': true,
+      'text-align': true,
+      'font-size': true,
+      'font-weight': true,
+      'font-family': true,
+      opacity: true,
+      display: true,
+      'border-radius': true,
+      border: true,
+      'line-height': true,
+      width: true,
+      'max-width': true,
+      height: true,
+    },
+  },
+  stripIgnoreTag: true,
+  stripIgnoreTagBody: ['script', 'style', 'iframe', 'object', 'embed'],
+  onTagAttr(tag, name, value, isWhiteAttr) {
+    if (!isWhiteAttr) return undefined;
+    if (name === 'href' || name === 'src') {
+      return isSafeScheme(value, false) ? `${name}="${escapeAttrValue(value.trim())}"` : '';
+    }
+    if (tag === 'a' && (name === 'target' || name === 'rel')) {
+      return '';
+    }
+    return undefined;
+  },
+  safeAttrValue(tag, name, value, cssFilter) {
+    if (name === 'href' || name === 'src') {
+      return isSafeScheme(value, false) ? escapeAttrValue(value.trim()) : '';
+    }
+    return safeAttrValue(tag, name, value, cssFilter);
+  },
+});
 
 export function sanitizeRichHtml(dirty: string): string {
-  return sanitizeHtml(dirty || '', {
-    allowedTags: [
-      'h1', 'h2', 'h3', 'h4', 'p', 'br', 'hr',
-      'strong', 'b', 'em', 'i', 'u', 's',
-      'blockquote', 'ul', 'ol', 'li',
-      'a', 'img', 'figure', 'figcaption',
-    ],
-    allowedAttributes: {
-      a: ['href', 'target', 'rel'],
-      img: ['src', 'alt', 'title', 'width', 'height'],
-    },
-    allowedSchemes: ['http', 'https'],
-    allowedSchemesByTag: {
-      img: ['http', 'https'],
-      a: ['http', 'https', 'mailto'],
-    },
-    allowProtocolRelative: false,
-    transformTags: {
-      a: (tagName, attribs) => ({
-        tagName,
-        attribs: {
-          ...attribs,
-          rel: 'noopener noreferrer',
-          target: attribs.target === '_blank' ? '_blank' : '_self',
-        },
-      }),
-    },
-  });
+  const cleaned = richHtmlSanitizer.process(dirty || '');
+  return cleaned.replace(/<a\b(?![^>]*\brel=)([^>]*)>/gi, '<a$1 rel="noopener noreferrer">');
 }
 
 export function sanitizeHtmlCreative(dirty: string): string {
-  return sanitizeHtml(dirty || '', {
-    allowedTags: [
-      'div', 'span', 'a', 'img', 'p', 'strong', 'b', 'em', 'i', 'br',
-      'h1', 'h2', 'h3', 'h4', 'small', 'figure', 'figcaption', 'picture', 'source',
-    ],
-    allowedAttributes: {
-      div: ['class', 'style'],
-      span: ['class', 'style'],
-      p: ['class', 'style'],
-      h1: ['class', 'style'],
-      h2: ['class', 'style'],
-      h3: ['class', 'style'],
-      h4: ['class', 'style'],
-      a: ['href', 'target', 'rel', 'class', 'style'],
-      img: ['src', 'alt', 'title', 'width', 'height', 'class', 'style'],
-      source: ['srcset', 'media', 'type'],
-    },
-    allowedSchemes: ['http', 'https'],
-    allowedSchemesByTag: {
-      img: ['http', 'https'],
-      a: ['http', 'https'],
-    },
-    allowProtocolRelative: false,
-    transformTags: {
-      a: (tagName, attribs) => ({
-        tagName,
-        attribs: {
-          ...attribs,
-          rel: 'noopener noreferrer sponsored',
-          target: '_blank',
-        },
-      }),
-    },
-  });
+  const cleaned = creativeHtmlSanitizer.process(dirty || '');
+  return cleaned.replace(/<a\b([^>]*)>/gi, '<a$1 target="_blank" rel="noopener noreferrer sponsored">');
 }
 
 export function sanitizePlainText(input: unknown, maxLen = 500): string {
@@ -81,7 +145,12 @@ export function hashFingerprint(raw: string): string {
 export function isValidSafeUrl(url: string, allowRelativeUpload = false): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
-  if (allowRelativeUpload && (trimmed.startsWith('/uploads/') || trimmed.startsWith('/src/assets/'))) {
+  if (
+    allowRelativeUpload &&
+    (trimmed.startsWith('/uploads/') ||
+      trimmed.startsWith('/src/assets/') ||
+      trimmed.startsWith('/assets/'))
+  ) {
     return !trimmed.includes('..');
   }
   try {
