@@ -16,6 +16,9 @@ export interface AuthUser {
 
 export interface AuthRequest extends Request {
   user?: AuthUser;
+  authToken?: string;
+  authTokenExp?: number;
+  authSource?: 'bearer' | 'cookie' | 'supabase';
 }
 
 export const SESSION_COOKIE_NAME = 'ddf_session';
@@ -29,14 +32,17 @@ let cachedDbFallbackSecret: string | null = null;
 let ephemeralFallbackSecret: string | null = null;
 let warnedMissingServerlessSecret = false;
 
+export const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const CLOCK_SKEW_MS = 60 * 1000; // 60s skew leeway
+
 /**
- * Resolves the HMAC session signing secret consistently across requests and serverless invocations.
+ * Resolves the HMAC session signing secret consistently across requests and server restarts.
  * Priority:
  *  1. AUTH_SECRET env var
  *  2. HMAC-derived from ADMIN_PASSCODE env var
  *  3. HMAC-derived from SUPABASE_SERVICE_ROLE_KEY env var (shared across Vercel/serverless instances)
  *  4. Persisted random 32-byte secret in SQLite server_secrets table
- *  5. In-memory crypto.randomBytes(32) fallback
+ *  5. Process-local in-memory crypto.randomBytes(32) fallback
  */
 function getSigningSecret(): string {
   const envAuthSecret = (process.env['AUTH_SECRET'] || '').trim();
@@ -68,6 +74,14 @@ function getSigningSecret(): string {
   if (cachedDbFallbackSecret) return cachedDbFallbackSecret;
 
   try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS server_secrets (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
     const existing = db
       .prepare("SELECT value FROM server_secrets WHERE key = 'session_signing_secret' LIMIT 1")
       .get() as { value: string } | undefined;
@@ -89,7 +103,7 @@ function getSigningSecret(): string {
       return stored.value;
     }
   } catch {
-    // Fall back to in-memory randomBytes if database is not yet initialized
+    // Fall back to process-local in-memory CSPRNG secret if database is unavailable
   }
 
   if (!ephemeralFallbackSecret) {
@@ -97,8 +111,6 @@ function getSigningSecret(): string {
   }
   return ephemeralFallbackSecret;
 }
-
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -148,41 +160,95 @@ export function issueSessionToken(
   return `${payload}.${sig}`;
 }
 
-export function verifySessionToken(
-  token: string,
-): { sub: number; role: UserRole; email?: string; full_name?: string } | null {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
+export interface DecodedSessionToken {
+  sub: number;
+  role: UserRole;
+  email?: string;
+  full_name?: string;
+  exp: number;
+}
+
+type VerifyTokenResult =
+  | { ok: true; data: DecodedSessionToken }
+  | { ok: false; reason: 'expired' | 'invalid' };
+
+function verifySessionTokenDetailed(token: string): VerifyTokenResult {
+  if (!token || typeof token !== 'string') {
+    return { ok: false, reason: 'invalid' };
+  }
+  const cleaned = token.trim();
+  const parts = cleaned.split('.');
+  if (parts.length !== 2) {
+    return { ok: false, reason: 'invalid' };
+  }
   const [payload, sig] = parts;
-  if (!payload || !sig) return null;
+  if (!payload || !sig) {
+    return { ok: false, reason: 'invalid' };
+  }
   const expectedSig = crypto
     .createHmac('sha256', getSigningSecret())
     .update(payload)
     .digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'invalid' };
+  }
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      sub: number;
-      role: UserRole;
-      email?: string;
-      full_name?: string;
-      exp: number;
+      sub?: unknown;
+      role?: unknown;
+      email?: unknown;
+      full_name?: unknown;
+      exp?: unknown;
     };
-    if (!parsed.sub || !parsed.exp || parsed.exp < Date.now() || !VALID_ROLES.has(parsed.role)) {
-      return null;
+    const sub = Number(parsed.sub);
+    const rawExp = Number(parsed.exp);
+    const expMs = Number.isFinite(rawExp) && rawExp > 0
+      ? rawExp < 1e12
+        ? rawExp * 1000
+        : rawExp
+      : NaN;
+    const role = typeof parsed.role === 'string' ? (parsed.role as UserRole) : null;
+
+    if (!Number.isInteger(sub) || sub <= 0 || !role || !VALID_ROLES.has(role) || !Number.isFinite(expMs)) {
+      return { ok: false, reason: 'invalid' };
+    }
+    if (expMs + CLOCK_SKEW_MS < Date.now()) {
+      return { ok: false, reason: 'expired' };
     }
     return {
-      sub: parsed.sub,
-      role: parsed.role,
-      email: parsed.email,
-      full_name: parsed.full_name,
+      ok: true,
+      data: {
+        sub,
+        role,
+        email: typeof parsed.email === 'string' ? parsed.email : undefined,
+        full_name: typeof parsed.full_name === 'string' ? parsed.full_name : undefined,
+        exp: expMs,
+      },
     };
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
+}
+
+export function verifySessionToken(token: string): DecodedSessionToken | null {
+  const result = verifySessionTokenDetailed(token);
+  return result.ok ? result.data : null;
+}
+
+function extractBearerToken(authHeader: string | undefined): string {
+  if (!authHeader || typeof authHeader !== 'string') return '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match || !match[1]) return '';
+  let raw = match[1].trim();
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  return raw;
 }
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -302,12 +368,7 @@ export async function requireAuth(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
-  const authHeader = req.headers.authorization;
-  const bearerToken =
-    authHeader && authHeader.startsWith('Bearer ')
-      ? authHeader.slice('Bearer '.length).trim()
-      : '';
-
+  const bearerToken = extractBearerToken(req.headers.authorization);
   const cookies = parseCookies(req.headers.cookie);
   const cookieToken = (cookies[SESSION_COOKIE_NAME] || '').trim();
 
@@ -316,22 +377,34 @@ export async function requireAuth(
     return;
   }
 
-  let decoded: { sub: number; role: UserRole; email?: string; full_name?: string } | null = null;
-  let usedCookieFallback = false;
+  let decoded: DecodedSessionToken | null = null;
+  let failureReason: 'expired' | 'invalid' = 'invalid';
+  let activeToken = '';
+  let authSource: 'bearer' | 'cookie' | 'supabase' = 'bearer';
 
   if (bearerToken) {
-    decoded = verifySessionToken(bearerToken);
+    const bearerResult = verifySessionTokenDetailed(bearerToken);
+    if (bearerResult.ok) {
+      decoded = bearerResult.data;
+      activeToken = bearerToken;
+      authSource = 'bearer';
+    } else {
+      failureReason = bearerResult.reason;
+    }
   }
 
   if (!decoded && cookieToken) {
-    const cookieDecoded = verifySessionToken(cookieToken);
-    if (cookieDecoded) {
+    const cookieResult = verifySessionTokenDetailed(cookieToken);
+    if (cookieResult.ok) {
       if (!isCookieCsrfSafe(req)) {
         res.status(403).json({ error: 'অনুরোধের উৎস যাচাই করা যায়নি।' });
         return;
       }
-      decoded = cookieDecoded;
-      usedCookieFallback = true;
+      decoded = cookieResult.data;
+      activeToken = cookieToken;
+      authSource = 'cookie';
+    } else if (!bearerToken) {
+      failureReason = cookieResult.reason;
     }
   }
 
@@ -354,7 +427,9 @@ export async function requireAuth(
               role: dbUser.role,
               email: dbUser.email,
               full_name: dbUser.full_name,
+              exp: 0,
             };
+            authSource = 'supabase';
           }
         }
       } catch {
@@ -364,7 +439,12 @@ export async function requireAuth(
   }
 
   if (!decoded) {
-    res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে বা অবৈধ টোকেন।' });
+    res.status(401).json({
+      error:
+        failureReason === 'expired'
+          ? 'সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
+          : 'অবৈধ অথেনটিকেশন টোকেন। অনুগ্রহ করে পুনরায় লগইন করুন।',
+    });
     return;
   }
 
@@ -374,12 +454,14 @@ export async function requireAuth(
     return;
   }
 
-  if (usedCookieFallback && isServerless) {
-    // Keep cookie active across serverless invocations
+  if (authSource === 'cookie' && isServerless) {
     res.setHeader('Cache-Control', 'no-store');
   }
 
   req.user = user;
+  req.authToken = activeToken || undefined;
+  req.authTokenExp = decoded.exp || undefined;
+  req.authSource = authSource;
   next();
 }
 

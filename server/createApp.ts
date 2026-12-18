@@ -18,6 +18,7 @@ import {
   requireAuth,
   requireRole,
   setSessionCookie,
+  TOKEN_TTL_MS,
   verifyEnvAdminPasscode,
   verifyPassword,
   type AuthRequest,
@@ -190,7 +191,7 @@ export function createApp(): express.Express {
       }
 
       const row = db
-        .prepare('SELECT id, email, password_hash, full_name, role, status, avatar_url FROM users WHERE email = ?')
+        .prepare('SELECT id, email, password_hash, full_name, role, status, avatar_url FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
         .get(email) as
         | {
             id: number;
@@ -311,9 +312,20 @@ export function createApp(): express.Express {
     const notifications = db
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(user.id);
-    const refreshedToken = issueSessionToken(user.id, user.role, user.email, user.full_name);
-    setSessionCookie(req, res, refreshedToken);
-    res.json({ user, reporter, notifications, token: refreshedToken });
+    const shouldRotateToken =
+      !req.authToken ||
+      req.authSource === 'supabase' ||
+      !req.authTokenExp ||
+      req.authTokenExp - Date.now() < TOKEN_TTL_MS / 2;
+
+    const responseToken = shouldRotateToken
+      ? issueSessionToken(user.id, user.role, user.email, user.full_name)
+      : req.authToken!;
+
+    if (shouldRotateToken) {
+      setSessionCookie(req, res, responseToken);
+    }
+    res.json({ user, reporter, notifications, token: responseToken });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -1801,6 +1813,10 @@ export function createApp(): express.Express {
 
     if (id === req.user!.id && status === 'suspended') {
       res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত করা যাবে না।' });
+      return;
+    }
+    if (role === 'super_admin' && req.user!.role !== 'super_admin') {
+      res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য কাউকে সুপার অ্যাডমিন করতে পারেন।' });
       return;
     }
     if (role) {

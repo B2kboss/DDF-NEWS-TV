@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { parseJsonResponse } from '../lib/safeJson.ts';
 import type { AuthUser, NotificationItem, Reporter } from '../types/news.ts';
 
@@ -24,13 +24,60 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Keep Bearer token strictly in React memory (never localStorage/sessionStorage);
   // HttpOnly session cookie is also carried via credentials: 'include'.
-  const [token, setToken] = useState<string | null>(null);
+  const [token, setTokenState] = useState<string | null>(null);
+  const tokenRef = useRef<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [reporter, setReporter] = useState<Reporter | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [hasEnvAdminPasscode, setHasEnvAdminPasscode] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  const setToken = useCallback((nextToken: string | null) => {
+    tokenRef.current = nextToken;
+    setTokenState((prev) => (prev === nextToken ? prev : nextToken));
+  }, []);
+
+  const clearSession = useCallback(() => {
+    setToken(null);
+    setUser(null);
+    setReporter(null);
+    setNotifications([]);
+  }, [setToken]);
+
+  const fetchMeWithToken = useCallback(
+    async (bearerOverride?: string | null) => {
+      const activeBearer = bearerOverride !== undefined ? bearerOverride : tokenRef.current;
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (activeBearer) {
+        headers['Authorization'] = `Bearer ${activeBearer}`;
+      }
+      const res = await fetch('/api/auth/me', {
+        credentials: 'include',
+        headers,
+      });
+      if (res.ok) {
+        const data = await parseJsonResponse<{
+          user: AuthUser;
+          reporter: Reporter | null;
+          notifications: NotificationItem[];
+          token?: string;
+        }>(res);
+        setUser(data.user);
+        setReporter(data.reporter);
+        setNotifications(data.notifications || []);
+        if (data.token) {
+          setToken(data.token);
+        }
+        return true;
+      }
+      if (res.status === 401) {
+        clearSession();
+      }
+      return false;
+    },
+    [clearSession, setToken],
+  );
 
   const checkAuthStatus = useCallback(async () => {
     try {
@@ -70,7 +117,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [setToken]);
 
   useEffect(() => {
     checkAuthStatus();
@@ -78,12 +125,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const authFetch = useCallback(
     async (input: string, init: RequestInit = {}): Promise<Response> => {
-      if (!token && !user) {
+      const activeBearer = tokenRef.current;
+      if (!activeBearer && !user) {
         throw new Error('লগইন করা নেই।');
       }
       const headers = new Headers(init.headers);
-      if (token) {
-        headers.set('Authorization', `Bearer ${token}`);
+      if (activeBearer) {
+        headers.set('Authorization', `Bearer ${activeBearer}`);
       }
       headers.set('X-Requested-With', 'XMLHttpRequest');
       if (typeof init.body === 'string' && !headers.has('Content-Type')) {
@@ -95,40 +143,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers,
       });
     },
-    [token, user],
+    [user],
   );
 
   const refreshMe = useCallback(async () => {
-    if (!token && !user) return;
-    const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-    const res = await fetch('/api/auth/me', {
-      credentials: 'include',
-      headers,
-    });
-    if (res.ok) {
-      const data = await parseJsonResponse<{
-        user: AuthUser;
-        reporter: Reporter | null;
-        notifications: NotificationItem[];
-        token?: string;
-      }>(res);
-      setUser(data.user);
-      setReporter(data.reporter);
-      setNotifications(data.notifications || []);
-      if (data.token && data.token !== token) {
-        setToken(data.token);
-      }
-    }
-  }, [token, user]);
-
-  useEffect(() => {
-    if (token) {
-      refreshMe();
-    }
-  }, [token, refreshMe]);
+    if (!tokenRef.current && !user) return;
+    await fetchMeWithToken(tokenRef.current);
+  }, [fetchMeWithToken, user]);
 
   const login = async (email: string, password: string) => {
     const res = await fetch('/api/auth/login', {
@@ -148,6 +169,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(data.token);
     setUser(data.user);
     setNeedsSetup(false);
+    await fetchMeWithToken(data.token);
   };
 
   const bootstrapSuperAdmin = async (email: string, fullName: string, password: string) => {
@@ -168,6 +190,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(data.token);
     setUser(data.user);
     setNeedsSetup(false);
+    await fetchMeWithToken(data.token);
   };
 
   const passcodeLogin = async (passcode: string) => {
@@ -188,6 +211,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(data.token);
     setUser(data.user);
     setNeedsSetup(false);
+    await fetchMeWithToken(data.token);
   };
 
   const logout = async () => {
@@ -200,14 +224,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore network error during logout
     }
-    setToken(null);
-    setUser(null);
-    setReporter(null);
-    setNotifications([]);
+    clearSession();
   };
 
   const markNotificationsRead = async () => {
-    if (!token && !user) return;
+    if (!tokenRef.current && !user) return;
     await authFetch('/api/auth/notifications/read', { method: 'POST' });
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
   };
