@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { db } from './db.ts';
+import { getSupabaseAdmin } from './supabaseAdmin.ts';
 
 export type UserRole = 'super_admin' | 'admin' | 'editor' | 'reporter';
 
@@ -17,17 +18,30 @@ export interface AuthRequest extends Request {
   user?: AuthUser;
 }
 
+export const SESSION_COOKIE_NAME = 'ddf_session';
+
 const isServerless = Boolean(
   process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME'],
 );
 
 const VALID_ROLES = new Set<UserRole>(['super_admin', 'admin', 'editor', 'reporter']);
+let cachedDbFallbackSecret: string | null = null;
 let ephemeralFallbackSecret: string | null = null;
+let warnedMissingServerlessSecret = false;
 
-// Per security rules: read process.env lazily with an in-memory randomBytes fallback (never hardcoded secret)
+/**
+ * Resolves the HMAC session signing secret consistently across requests and serverless invocations.
+ * Priority:
+ *  1. AUTH_SECRET env var
+ *  2. HMAC-derived from ADMIN_PASSCODE env var
+ *  3. HMAC-derived from SUPABASE_SERVICE_ROLE_KEY env var (shared across Vercel/serverless instances)
+ *  4. Persisted random 32-byte secret in SQLite server_secrets table
+ *  5. In-memory crypto.randomBytes(32) fallback
+ */
 function getSigningSecret(): string {
   const envAuthSecret = (process.env['AUTH_SECRET'] || '').trim();
   if (envAuthSecret) return envAuthSecret;
+
   const envAdminPasscode = (process.env['ADMIN_PASSCODE'] || '').trim();
   if (envAdminPasscode) {
     return crypto
@@ -35,6 +49,49 @@ function getSigningSecret(): string {
       .update(envAdminPasscode)
       .digest('hex');
   }
+
+  const envSupabaseServiceKey = (process.env['SUPABASE_SERVICE_ROLE_KEY'] || '').trim();
+  if (envSupabaseServiceKey) {
+    return crypto
+      .createHmac('sha256', 'ddf-news-session-key')
+      .update(envSupabaseServiceKey)
+      .digest('hex');
+  }
+
+  if (isServerless && !warnedMissingServerlessSecret) {
+    warnedMissingServerlessSecret = true;
+    console.warn(
+      '[DDF NEWS] AUTH_SECRET is not configured. Set AUTH_SECRET (or SUPABASE_SERVICE_ROLE_KEY) in environment variables for cross-instance serverless session verification.',
+    );
+  }
+
+  if (cachedDbFallbackSecret) return cachedDbFallbackSecret;
+
+  try {
+    const existing = db
+      .prepare("SELECT value FROM server_secrets WHERE key = 'session_signing_secret' LIMIT 1")
+      .get() as { value: string } | undefined;
+    if (existing?.value) {
+      cachedDbFallbackSecret = existing.value;
+      return existing.value;
+    }
+
+    const generated = crypto.randomBytes(32).toString('hex');
+    db.prepare(
+      "INSERT OR IGNORE INTO server_secrets (key, value) VALUES ('session_signing_secret', ?)",
+    ).run(generated);
+
+    const stored = db
+      .prepare("SELECT value FROM server_secrets WHERE key = 'session_signing_secret' LIMIT 1")
+      .get() as { value: string } | undefined;
+    if (stored?.value) {
+      cachedDbFallbackSecret = stored.value;
+      return stored.value;
+    }
+  } catch {
+    // Fall back to in-memory randomBytes if database is not yet initialized
+  }
+
   if (!ephemeralFallbackSecret) {
     ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
   }
@@ -94,6 +151,7 @@ export function issueSessionToken(
 export function verifySessionToken(
   token: string,
 ): { sub: number; role: UserRole; email?: string; full_name?: string } | null {
+  if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
@@ -127,26 +185,101 @@ export function verifySessionToken(
   }
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'অনুমোদিত সেশন প্রয়োজন।' });
-    return;
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
   }
-  const token = authHeader.slice('Bearer '.length).trim();
-  const decoded = verifySessionToken(token);
-  if (!decoded) {
-    res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে বা অবৈধ টোকেন।' });
-    return;
-  }
-  let user = db
-    .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE id = ?')
-    .get(decoded.sub) as AuthUser | undefined;
+  return out;
+}
 
-  if (!user && decoded.email) {
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
+
+export function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(TOKEN_TTL_MS / 1000);
+  const base = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly`;
+  const cookieValue = isHttpsRequest(req)
+    ? `${base}; Secure; SameSite=None; Partitioned`
+    : `${base}; SameSite=Lax`;
+  res.append('Set-Cookie', cookieValue);
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const base = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly`;
+  const cookieValue = isHttpsRequest(req)
+    ? `${base}; Secure; SameSite=None; Partitioned`
+    : `${base}; SameSite=Lax`;
+  res.append('Set-Cookie', cookieValue);
+}
+
+function isCookieCsrfSafe(req: Request): boolean {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+    return true;
+  }
+  const requestedWith = String(req.headers['x-requested-with'] || '').toLowerCase();
+  if (requestedWith === 'xmlhttprequest') {
+    return true;
+  }
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  if (!expectedHost) return false;
+
+  const origin = String(req.headers.origin || '').trim();
+  if (origin) {
+    try {
+      return new URL(origin).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+  const referer = String(req.headers.referer || '').trim();
+  if (referer) {
+    try {
+      return new URL(referer).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveOrProvisionUser(decoded: {
+  sub: number;
+  role: UserRole;
+  email?: string;
+  full_name?: string;
+}): AuthUser | undefined {
+  let user: AuthUser | undefined;
+
+  // Prefer lookup by email first to avoid auto-increment ID collisions across serverless instances
+  if (decoded.email) {
     user = db
-      .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE email = ?')
+      .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
       .get(decoded.email) as AuthUser | undefined;
+  }
+
+  if (!user && (!decoded.email || !isServerless)) {
+    user = db
+      .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE id = ?')
+      .get(decoded.sub) as AuthUser | undefined;
   }
 
   // On ephemeral serverless containers (e.g. Vercel /tmp SQLite cold starts),
@@ -154,18 +287,98 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
   if (!user && isServerless && decoded.email) {
     const randomPass = hashPassword(crypto.randomBytes(24).toString('hex'));
     const fullName = decoded.full_name || 'প্রধান সম্পাদক';
-    const insert = db
+    user = db
       .prepare(
         "INSERT INTO users (email, password_hash, full_name, role, status) VALUES (?, ?, ?, ?, 'active') ON CONFLICT(email) DO UPDATE SET role = excluded.role RETURNING id, email, full_name, role, status, avatar_url",
       )
-      .get(decoded.email, randomPass, fullName, decoded.role) as AuthUser | undefined;
-    user = insert;
+      .get(decoded.email.toLowerCase(), randomPass, fullName, decoded.role) as AuthUser | undefined;
   }
 
+  return user;
+}
+
+export async function requireAuth(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  const authHeader = req.headers.authorization;
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = (cookies[SESSION_COOKIE_NAME] || '').trim();
+
+  if (!bearerToken && !cookieToken) {
+    res.status(401).json({ error: 'অনুমোদিত সেশন প্রয়োজন।' });
+    return;
+  }
+
+  let decoded: { sub: number; role: UserRole; email?: string; full_name?: string } | null = null;
+  let usedCookieFallback = false;
+
+  if (bearerToken) {
+    decoded = verifySessionToken(bearerToken);
+  }
+
+  if (!decoded && cookieToken) {
+    const cookieDecoded = verifySessionToken(cookieToken);
+    if (cookieDecoded) {
+      if (!isCookieCsrfSafe(req)) {
+        res.status(403).json({ error: 'অনুরোধের উৎস যাচাই করা যায়নি।' });
+        return;
+      }
+      decoded = cookieDecoded;
+      usedCookieFallback = true;
+    }
+  }
+
+  // Optional Supabase Auth JWT verification when Bearer token is a 3-part JWT and Supabase Admin is configured
+  if (!decoded && bearerToken && bearerToken.split('.').length === 3) {
+    const supabaseAdmin = getSupabaseAdmin();
+    if (supabaseAdmin) {
+      try {
+        const { data, error } = await supabaseAdmin.auth.getUser(bearerToken);
+        if (!error && data?.user?.email) {
+          const sbEmail = data.user.email.toLowerCase();
+          const dbUser = db
+            .prepare(
+              'SELECT id, email, full_name, role, status, avatar_url FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1',
+            )
+            .get(sbEmail) as AuthUser | undefined;
+          if (dbUser) {
+            decoded = {
+              sub: dbUser.id,
+              role: dbUser.role,
+              email: dbUser.email,
+              full_name: dbUser.full_name,
+            };
+          }
+        }
+      } catch {
+        // Ignore Supabase fallback failure and return 401 below
+      }
+    }
+  }
+
+  if (!decoded) {
+    res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে বা অবৈধ টোকেন।' });
+    return;
+  }
+
+  const user = resolveOrProvisionUser(decoded);
   if (!user || user.status !== 'active') {
     res.status(401).json({ error: 'ব্যবহারকারী সক্রিয় নন।' });
     return;
   }
+
+  if (usedCookieFallback && isServerless) {
+    // Keep cookie active across serverless invocations
+    res.setHeader('Cache-Control', 'no-store');
+  }
+
   req.user = user;
   next();
 }

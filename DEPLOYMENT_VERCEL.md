@@ -4,6 +4,7 @@
 Configure the following variables in your hosting environment (Vercel Project Settings -> Environment Variables or AI Studio Secrets):
 
 - `APP_URL`: Your production domain (e.g., `https://ddfnews.com`). Used for canonical URLs, Open Graph tags, `sitemap.xml`, and `robots.txt`.
+- `AUTH_SECRET` *(Recommended for Vercel)*: A random 32+ character secret used to sign and verify session tokens consistently across serverless function invocations.
 - `ADMIN_PASSCODE` *(Optional)*: Server-side Super Admin passcode override. If left unset, the first-run setup screen at `/admin` allows you to securely claim the initial Super Admin account.
 - `SUPABASE_URL` *(Optional)*: Your Supabase Project URL (`https://<ref>.supabase.co`).
 - `SUPABASE_ANON_KEY` *(Optional)*: Your Supabase anonymous/public key.
@@ -20,7 +21,7 @@ Configure the following variables in your hosting environment (Vercel Project Se
 2. Build Command: `npm run build`
 3. Output Directory: `dist`
 4. Start Command (for Node server mode): `npm start`
-5. Add your environment variables (`APP_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`).
+5. Add your environment variables (`APP_URL`, `AUTH_SECRET`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`).
 6. Deploy and verify `/sitemap.xml`, `/robots.txt`, `/admin`, and `/reporter`.
 
 ## 4. Google Indexing & AdSense

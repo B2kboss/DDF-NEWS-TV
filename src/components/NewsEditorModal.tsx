@@ -3,6 +3,7 @@ import { ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { usePortal } from '../context/PortalContext.tsx';
 import { parseGalleryImages } from '../lib/formatters.ts';
+import { parseJsonResponse } from '../lib/safeJson.ts';
 import { RichTextEditor } from './RichTextEditor.tsx';
 import type { NewsItem } from '../types/news.ts';
 
@@ -84,9 +85,12 @@ export function NewsEditorModal({ article, onClose, onSaved }: NewsEditorModalPr
     fd.append('media_type', 'photo');
     fd.append('title', title || file.name);
     const res = await authFetch('/api/upload', { method: 'POST', body: fd });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'ছবি আপলোড ব্যর্থ হয়েছে।');
-    return data.url as string;
+    const data = await parseJsonResponse<{ url?: string; error?: string }>(
+      res,
+      'ছবি আপলোড ব্যর্থ হয়েছে।',
+    );
+    if (!res.ok || !data.url) throw new Error(data.error || 'ছবি আপলোড ব্যর্থ হয়েছে।');
+    return data.url;
   };
 
   const handleFeaturedUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -160,7 +164,7 @@ export function NewsEditorModal({ article, onClose, onSaved }: NewsEditorModalPr
         method,
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await parseJsonResponse<{ error?: string }>(res, 'সংরক্ষণ করা যায়নি।');
       if (!res.ok) {
         setError(data.error || 'সংরক্ষণ করা যায়নি।');
         return;

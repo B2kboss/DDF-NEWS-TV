@@ -12,10 +12,12 @@ import {
   promoteScheduledNews,
 } from './db.ts';
 import {
+  clearSessionCookie,
   hashPassword,
   issueSessionToken,
   requireAuth,
   requireRole,
+  setSessionCookie,
   verifyEnvAdminPasscode,
   verifyPassword,
   type AuthRequest,
@@ -170,6 +172,7 @@ export function createApp(): express.Express {
           avatar_url: string;
         };
       const token = issueSessionToken(user.id, user.role, user.email, user.full_name);
+      setSessionCookie(req, res, token);
       res.status(201).json({ token, user });
     } catch (err) {
       console.error('Bootstrap error:', err);
@@ -210,6 +213,7 @@ export function createApp(): express.Express {
       }
 
       const token = issueSessionToken(row.id, row.role, row.email, row.full_name);
+      setSessionCookie(req, res, token);
       res.json({
         token,
         user: {
@@ -291,6 +295,7 @@ export function createApp(): express.Express {
         adminUser.email,
         adminUser.full_name,
       );
+      setSessionCookie(req, res, token);
       res.json({ token, user: adminUser });
     } catch (err) {
       console.error('Passcode login error:', err);
@@ -306,7 +311,14 @@ export function createApp(): express.Express {
     const notifications = db
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(user.id);
-    res.json({ user, reporter, notifications });
+    const refreshedToken = issueSessionToken(user.id, user.role, user.email, user.full_name);
+    setSessionCookie(req, res, refreshedToken);
+    res.json({ user, reporter, notifications, token: refreshedToken });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/notifications/read', requireAuth, (req: AuthRequest, res) => {
@@ -822,6 +834,13 @@ export function createApp(): express.Express {
         res.status(400).json({ error: 'সংবাদের বিভাগ নির্বাচন করুন।' });
         return;
       }
+      const categoryExists = db
+        .prepare('SELECT id FROM categories WHERE id = ? LIMIT 1')
+        .get(categoryId) as { id: number } | undefined;
+      if (!categoryExists) {
+        res.status(400).json({ error: 'নির্বাচিত বিভাগটি পাওয়া যায়নি।' });
+        return;
+      }
       if (featuredImage && !isValidSafeUrl(featuredImage, true)) {
         res.status(400).json({ error: 'অবৈধ ছবির লিংক।' });
         return;
@@ -848,9 +867,18 @@ export function createApp(): express.Express {
           : null;
 
       let reporterId: number | null =
-        isEditorialAdmin && Number.isFinite(Number(req.body?.reporter_id))
+        isEditorialAdmin && Number.isFinite(Number(req.body?.reporter_id)) && Number(req.body?.reporter_id) > 0
           ? Number(req.body.reporter_id)
           : null;
+
+      if (reporterId) {
+        const repExists = db
+          .prepare('SELECT id FROM reporters WHERE id = ? LIMIT 1')
+          .get(reporterId) as { id: number } | undefined;
+        if (!repExists) {
+          reporterId = null;
+        }
+      }
 
       if (!reporterId) {
         const ownReporter = db
@@ -1013,10 +1041,18 @@ export function createApp(): express.Express {
         publishedAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
       }
 
-      const reporterId =
-        isEditorialAdmin && Number.isFinite(Number(req.body?.reporter_id))
+      let reporterId =
+        isEditorialAdmin && Number.isFinite(Number(req.body?.reporter_id)) && Number(req.body?.reporter_id) > 0
           ? Number(req.body.reporter_id)
           : (existing['reporter_id'] as number | null);
+      if (reporterId) {
+        const repExists = db
+          .prepare('SELECT id FROM reporters WHERE id = ? LIMIT 1')
+          .get(reporterId) as { id: number } | undefined;
+        if (!repExists) {
+          reporterId = existing['reporter_id'] as number | null;
+        }
+      }
 
       const isFeatured = isEditorialAdmin
         ? req.body?.is_featured !== undefined
