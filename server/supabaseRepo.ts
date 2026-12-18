@@ -50,11 +50,27 @@ function flattenNewsRow(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 function normalizeCategory(row: Record<string, unknown>): Record<string, unknown> {
+  const slug = String(row['slug'] || row['id'] || '').trim();
+  const fallbackName = String(
+    row['name_bn'] || row['name'] || row['title'] || row['name_en'] || slug || 'বিভাগ',
+  ).trim();
+  const isActiveRaw = row['is_active'];
+  const isActive =
+    isActiveRaw === undefined || isActiveRaw === null ? 1 : boolToInt(isActiveRaw);
+  const parentIdRaw = row['parent_id'];
+  const parentId =
+    parentIdRaw === undefined || parentIdRaw === null || parentIdRaw === ''
+      ? null
+      : Number(parentIdRaw);
   return {
     ...row,
+    name_bn: fallbackName,
+    name_en: String(row['name_en'] || fallbackName),
+    slug,
+    parent_id: Number.isFinite(parentId) && parentId && parentId > 0 ? parentId : null,
     is_region: boolToInt(row['is_region']),
-    is_active: boolToInt(row['is_active']),
-    display_order: Number(row['display_order'] || 0),
+    is_active: isActive,
+    display_order: Number(row['display_order'] ?? row['sort_order'] ?? 0),
     description: row['description'] || '',
   };
 }
@@ -318,12 +334,22 @@ export async function createMediaInSupabase(input: {
 
 export async function getPublicBootstrapFromSupabase(): Promise<Record<string, unknown>> {
   const sb = requireClient();
-  await Promise.all([promoteSupabaseScheduledNews(), expireSupabaseEndedAds()]);
+  await Promise.all([
+    promoteSupabaseScheduledNews().catch((err) => {
+      console.warn('Supabase promoteScheduledNews skipped:', err?.message || err);
+    }),
+    expireSupabaseEndedAds().catch((err) => {
+      console.warn('Supabase expireSupabaseEndedAds skipped:', err?.message || err);
+    }),
+  ]);
   const today = new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
 
-  const [settings, catRes, socialRes, breakingRes, adsRes, repRes] = await Promise.all([
-    getSupabaseSettingsMap(),
+  const [settings, catInitialRes, socialRes, breakingRes, adsRes, repRes] = await Promise.all([
+    getSupabaseSettingsMap().catch((err) => {
+      console.warn('Supabase site_settings query failed:', err?.message || err);
+      return {} as Record<string, string>;
+    }),
     sb
       .from('categories')
       .select('*')
@@ -355,6 +381,39 @@ export async function getPublicBootstrapFromSupabase(): Promise<Record<string, u
       .eq('is_active', true),
   ]);
 
+  let categoryRows = catInitialRes.data || [];
+  if (catInitialRes.error) {
+    console.warn('Supabase categories filtered query failed, retrying without optional filters:', {
+      code: catInitialRes.error.code,
+      message: catInitialRes.error.message,
+    });
+    const fallbackCatRes = await sb.from('categories').select('*').order('id', { ascending: true });
+    if (fallbackCatRes.error) {
+      console.error('Supabase categories fallback query failed:', {
+        code: fallbackCatRes.error.code,
+        message: fallbackCatRes.error.message,
+      });
+    } else {
+      categoryRows = (fallbackCatRes.data || []).filter((c) => {
+        const active = (c as Record<string, unknown>)['is_active'];
+        return active === undefined || active === null || Boolean(active);
+      });
+    }
+  }
+
+  if (socialRes.error) {
+    console.warn('Supabase social_links query failed:', socialRes.error.message);
+  }
+  if (breakingRes.error) {
+    console.warn('Supabase breaking_news query failed:', breakingRes.error.message);
+  }
+  if (adsRes.error) {
+    console.warn('Supabase advertisements query failed:', adsRes.error.message);
+  }
+  if (repRes.error) {
+    console.warn('Supabase reporters query failed:', repRes.error.message);
+  }
+
   const activeAds = (adsRes.data || [])
     .filter((a) => {
       const start = a.start_date ? String(a.start_date).slice(0, 10) : '';
@@ -367,7 +426,7 @@ export async function getPublicBootstrapFromSupabase(): Promise<Record<string, u
 
   return {
     settings,
-    categories: (catRes.data || []).map((c) => normalizeCategory(c as Record<string, unknown>)),
+    categories: categoryRows.map((c) => normalizeCategory(c as Record<string, unknown>)),
     socialLinks: (socialRes.data || []).map((s) => normalizeSocial(s as Record<string, unknown>)),
     breakingNews: (breakingRes.data || []).map((b) => normalizeBreaking(b as Record<string, unknown>)),
     ads: activeAds,

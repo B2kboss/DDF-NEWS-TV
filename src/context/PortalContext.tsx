@@ -70,9 +70,11 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
         setBreakingNews(data.breakingNews || []);
         setAds(data.ads || []);
         setReporters(data.reporters || []);
+      } else {
+        console.warn('Failed to load portal bootstrap:', res.status);
       }
-    } catch {
-      // keep existing state on transient error
+    } catch (err) {
+      console.warn('Portal bootstrap fetch error:', err);
     } finally {
       setLoading(false);
     }
