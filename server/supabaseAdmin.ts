@@ -6,11 +6,22 @@ let cachedAuthClient: SupabaseClient | null = null;
 let cachedAuthKey = '';
 
 function getServerSupabaseUrl(): string {
-  return (process.env['SUPABASE_URL'] || process.env['VITE_SUPABASE_URL'] || '').trim();
+  return (process.env['SUPABASE_URL'] || process.env['VITE_SUPABASE_URL'] || '')
+    .trim()
+    .replace(/\/+$/, '');
 }
 
 function getServerServiceRoleKey(): string {
   return (process.env['SUPABASE_SERVICE_ROLE_KEY'] || '').trim();
+}
+
+function getServerPublicAuthApiKey(): string {
+  return (
+    process.env['SUPABASE_ANON_KEY'] ||
+    process.env['VITE_SUPABASE_ANON_KEY'] ||
+    process.env['SUPABASE_SERVICE_ROLE_KEY'] ||
+    ''
+  ).trim();
 }
 
 function getServerAuthApiKey(): string {
@@ -27,7 +38,7 @@ export function isServerSupabaseConfigured(): boolean {
 }
 
 export function isSupabaseAuthConfigured(): boolean {
-  return Boolean(getServerSupabaseUrl() && getServerAuthApiKey());
+  return Boolean(getServerSupabaseUrl() && getServerPublicAuthApiKey());
 }
 
 /**
@@ -80,11 +91,11 @@ export function getSupabaseAuthVerifier(): SupabaseClient | null {
 
 /**
  * Creates a one-shot non-persisting Supabase client for password verification during login
- * so concurrent logins never share auth state.
+ * so concurrent logins never share auth state. Prefers anon key over service-role key.
  */
 export function createEphemeralSupabaseAuthClient(): SupabaseClient | null {
   const url = getServerSupabaseUrl();
-  const apiKey = getServerAuthApiKey();
+  const apiKey = getServerPublicAuthApiKey();
   if (!url || !apiKey) {
     return null;
   }

@@ -37,6 +37,7 @@ import {
 import {
   createEphemeralSupabaseAuthClient,
   isServerSupabaseConfigured,
+  isSupabaseAuthConfigured,
   uploadBufferToSupabaseStorage,
 } from './supabaseAdmin.ts';
 import {
@@ -182,9 +183,11 @@ export function createApp(): express.Express {
       db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'super_admin'").get() as { c: number }
     ).c;
     const hasEnvAdminPasscode = Boolean((process.env['ADMIN_PASSCODE'] || '').trim());
+    const supabaseAuthConfigured = isSupabaseAuthConfigured();
     res.json({
-      needsSetup: superAdminCount === 0,
+      needsSetup: !supabaseAuthConfigured && superAdminCount === 0,
       hasEnvAdminPasscode,
+      supabaseAuthConfigured,
     });
   });
 
@@ -248,13 +251,87 @@ export function createApp(): express.Express {
 
   app.post('/api/auth/login', async (req, res) => {
     try {
-      const email = sanitizePlainText(req.body?.email, 160).toLowerCase();
+      const email =
+        typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
       if (!email || !password) {
         res.status(400).json({ error: 'ইমেইল এবং পাসওয়ার্ড দিন।' });
         return;
       }
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'সঠিক ইমেইল ঠিকানা প্রদান করুন।' });
+        return;
+      }
 
+      // 1. Primary path: verify credentials directly against Supabase Auth when configured
+      const supabaseClient = createEphemeralSupabaseAuthClient();
+      if (supabaseClient) {
+        const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+
+        if (!error && data?.user) {
+          const syncedUser = await syncSupabaseUserToLocalDb(data.user);
+          if (!syncedUser || syncedUser.status !== 'active') {
+            res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে বা অনুমোদিত নয়।' });
+            return;
+          }
+          const token = issueSessionToken(
+            syncedUser.id,
+            syncedUser.role,
+            syncedUser.email,
+            syncedUser.full_name,
+          );
+          setSessionCookie(req, res, token);
+          res.json({ token, user: syncedUser });
+          return;
+        }
+
+        if (error) {
+          const errCode = String((error as { code?: string }).code || '').toLowerCase();
+          const errMsg = String(error.message || '').toLowerCase();
+          const errStatus = Number((error as { status?: number }).status || 0);
+          console.warn('Supabase Auth login failed:', {
+            status: errStatus || undefined,
+            code: errCode || undefined,
+            message: error.message,
+          });
+
+          if (errCode === 'email_not_confirmed' || errMsg.includes('email not confirmed')) {
+            res.status(403).json({
+              error:
+                'আপনার ইমেইলটি এখনো কনফার্ম (Verify) করা হয়নি। Supabase Auth ড্যাশবোর্ড বা ইমেইল ইনবক্স থেকে অ্যাকাউন্টটি কনফার্ম করুন।',
+            });
+            return;
+          }
+          if (errCode === 'user_banned' || errMsg.includes('banned')) {
+            res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
+            return;
+          }
+          if (errStatus === 429 || errCode === 'over_request_rate_limit' || errMsg.includes('rate limit')) {
+            res.status(429).json({ error: 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।' });
+            return;
+          }
+          if (
+            errMsg.includes('invalid api key') ||
+            errMsg.includes('fetch failed') ||
+            errMsg.includes('network') ||
+            errStatus >= 500
+          ) {
+            res.status(503).json({
+              error:
+                'Supabase অথেন্টিকেশন সার্ভারে সংযোগ করা যায়নি। সার্ভারে SUPABASE_URL এবং SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY সঠিক আছে কি না যাচাই করুন।',
+            });
+            return;
+          }
+
+          // When full server Supabase mode is enabled, reject immediately on invalid credentials
+          if (isServerSupabaseConfigured()) {
+            res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
+            return;
+          }
+        }
+      }
+
+      // 2. Local SQLite authentication (used when Supabase is not configured on the server)
       const row = db
         .prepare('SELECT id, email, password_hash, full_name, role, status, avatar_url FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
         .get(email) as
@@ -288,32 +365,6 @@ export function createApp(): express.Express {
           },
         });
         return;
-      }
-
-      // Optional fallback: verify credentials directly against Supabase Auth
-      const supabaseClient = createEphemeralSupabaseAuthClient();
-      if (supabaseClient) {
-        const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
-        if (!error && data?.user) {
-          const syncedUser = await syncSupabaseUserToLocalDb(data.user);
-          if (!syncedUser) {
-            res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে বা অনুমোদিত নয়।' });
-            return;
-          }
-          if (syncedUser.status !== 'active') {
-            res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
-            return;
-          }
-          const token = issueSessionToken(
-            syncedUser.id,
-            syncedUser.role,
-            syncedUser.email,
-            syncedUser.full_name,
-          );
-          setSessionCookie(req, res, token);
-          res.json({ token, user: syncedUser });
-          return;
-        }
       }
 
       res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });

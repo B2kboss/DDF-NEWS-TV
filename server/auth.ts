@@ -530,7 +530,15 @@ export async function syncSupabaseUserToLocalDb(sbUser: SupabaseUser): Promise<A
         .eq('auth_uid', sbUser.id)
         .maybeSingle();
 
-      if (!query.data && !query.error) {
+      if (!query.data) {
+        query = await supabaseAdmin
+          .from('users')
+          .select('role, status, full_name, avatar_url')
+          .eq('id', sbUser.id)
+          .maybeSingle();
+      }
+
+      if (!query.data) {
         query = await supabaseAdmin
           .from('users')
           .select('role, status, full_name, avatar_url')
@@ -569,8 +577,26 @@ export async function syncSupabaseUserToLocalDb(sbUser: SupabaseUser): Promise<A
     .get(email) as AuthUser | undefined;
 
   if (localUser) {
-    if (localUser.status !== 'active') {
-      return localUser;
+    const nextRole = authoritativeRole || localUser.role;
+    const nextStatus = authoritativeStatus || localUser.status;
+    const nextFullName = remoteFullName || localUser.full_name;
+    const nextAvatarUrl = remoteAvatarUrl || localUser.avatar_url || '';
+    if (
+      nextRole !== localUser.role ||
+      nextStatus !== localUser.status ||
+      nextFullName !== localUser.full_name ||
+      nextAvatarUrl !== (localUser.avatar_url || '')
+    ) {
+      db.prepare(
+        "UPDATE users SET role = ?, status = ?, full_name = ?, avatar_url = ?, updated_at = datetime('now') WHERE id = ?",
+      ).run(nextRole, nextStatus, nextFullName, nextAvatarUrl, localUser.id);
+      localUser = {
+        ...localUser,
+        role: nextRole,
+        status: nextStatus,
+        full_name: nextFullName,
+        avatar_url: nextAvatarUrl,
+      };
     }
     return localUser;
   }
