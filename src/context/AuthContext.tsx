@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { parseJsonResponse } from '../lib/safeJson.ts';
 import type { AuthUser, NotificationItem, Reporter } from '../types/news.ts';
 
 interface AuthContextValue {
@@ -34,9 +35,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const res = await fetch('/api/auth/status');
       if (res.ok) {
-        const data = (await res.json()) as { needsSetup: boolean; hasEnvAdminPasscode: boolean };
-        setNeedsSetup(data.needsSetup);
-        setHasEnvAdminPasscode(data.hasEnvAdminPasscode);
+        const data = await parseJsonResponse<{
+          needsSetup: boolean;
+          hasEnvAdminPasscode: boolean;
+        }>(res);
+        setNeedsSetup(Boolean(data.needsSetup));
+        setHasEnvAdminPasscode(Boolean(data.hasEnvAdminPasscode));
       }
     } catch {
       // ignore transient error
@@ -70,11 +74,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.ok) {
-      const data = (await res.json()) as {
+      const data = await parseJsonResponse<{
         user: AuthUser;
         reporter: Reporter | null;
         notifications: NotificationItem[];
-      };
+      }>(res);
       setUser(data.user);
       setReporter(data.reporter);
       setNotifications(data.notifications || []);
@@ -93,7 +97,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
     });
-    const data = await res.json();
+    const data = await parseJsonResponse<{ token: string; user: AuthUser; error?: string }>(
+      res,
+      'লগইন ব্যর্থ হয়েছে।',
+    );
     if (!res.ok) throw new Error(data.error || 'লগইন ব্যর্থ হয়েছে।');
     setToken(data.token);
     setUser(data.user);
@@ -106,7 +113,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, full_name: fullName, password }),
     });
-    const data = await res.json();
+    const data = await parseJsonResponse<{ token: string; user: AuthUser; error?: string }>(
+      res,
+      'সুপার অ্যাডমিন তৈরি করা যায়নি।',
+    );
     if (!res.ok) throw new Error(data.error || 'সুপার অ্যাডমিন তৈরি করা যায়নি।');
     setToken(data.token);
     setUser(data.user);
@@ -119,7 +129,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ passcode }),
     });
-    const data = await res.json();
+    const data = await parseJsonResponse<{ token: string; user: AuthUser; error?: string }>(
+      res,
+      'পাসকোড যাচাই ব্যর্থ হয়েছে।',
+    );
     if (!res.ok) throw new Error(data.error || 'পাসকোড যাচাই ব্যর্থ হয়েছে।');
     setToken(data.token);
     setUser(data.user);

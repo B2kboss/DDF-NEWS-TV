@@ -17,8 +17,18 @@ export interface AuthRequest extends Request {
   user?: AuthUser;
 }
 
+const isServerless = Boolean(
+  process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME'],
+);
+
 // Per security rules: read process.env with an in-memory randomBytes fallback (never hardcoded secret)
-const SIGNING_SECRET = process.env['AUTH_SECRET'] || crypto.randomBytes(32).toString('hex');
+const envAuthSecret = (process.env['AUTH_SECRET'] || '').trim();
+const envAdminPasscode = (process.env['ADMIN_PASSCODE'] || '').trim();
+const SIGNING_SECRET =
+  envAuthSecret ||
+  (envAdminPasscode
+    ? crypto.createHmac('sha256', 'ddf-news-session-key').update(envAdminPasscode).digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 export function hashPassword(password: string): string {
@@ -47,11 +57,18 @@ export function verifyEnvAdminPasscode(input: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function issueSessionToken(userId: number, role: UserRole): string {
+export function issueSessionToken(
+  userId: number,
+  role: UserRole,
+  email?: string,
+  fullName?: string,
+): string {
   const payload = Buffer.from(
     JSON.stringify({
       sub: userId,
       role,
+      email: email || '',
+      full_name: fullName || '',
       exp: Date.now() + TOKEN_TTL_MS,
     }),
   ).toString('base64url');
@@ -62,7 +79,9 @@ export function issueSessionToken(userId: number, role: UserRole): string {
   return `${payload}.${sig}`;
 }
 
-export function verifySessionToken(token: string): { sub: number; role: UserRole } | null {
+export function verifySessionToken(
+  token: string,
+): { sub: number; role: UserRole; email?: string; full_name?: string } | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
@@ -78,10 +97,17 @@ export function verifySessionToken(token: string): { sub: number; role: UserRole
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       sub: number;
       role: UserRole;
+      email?: string;
+      full_name?: string;
       exp: number;
     };
     if (!parsed.sub || !parsed.exp || parsed.exp < Date.now()) return null;
-    return { sub: parsed.sub, role: parsed.role };
+    return {
+      sub: parsed.sub,
+      role: parsed.role,
+      email: parsed.email,
+      full_name: parsed.full_name,
+    };
   } catch {
     return null;
   }
@@ -99,9 +125,29 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
     res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে বা অবৈধ টোকেন।' });
     return;
   }
-  const user = db
+  let user = db
     .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE id = ?')
     .get(decoded.sub) as AuthUser | undefined;
+
+  if (!user && decoded.email) {
+    user = db
+      .prepare('SELECT id, email, full_name, role, status, avatar_url FROM users WHERE email = ?')
+      .get(decoded.email) as AuthUser | undefined;
+  }
+
+  // On ephemeral serverless containers (e.g. Vercel /tmp SQLite cold starts),
+  // recreate the verified user row if the HMAC-signed session token is valid.
+  if (!user && isServerless && decoded.email) {
+    const randomPass = hashPassword(crypto.randomBytes(24).toString('hex'));
+    const fullName = decoded.full_name || 'প্রধান সম্পাদক';
+    const insert = db
+      .prepare(
+        "INSERT INTO users (email, password_hash, full_name, role, status) VALUES (?, ?, ?, ?, 'active') ON CONFLICT(email) DO UPDATE SET role = excluded.role RETURNING id, email, full_name, role, status, avatar_url",
+      )
+      .get(decoded.email, randomPass, fullName, decoded.role) as AuthUser | undefined;
+    user = insert;
+  }
+
   if (!user || user.status !== 'active') {
     res.status(401).json({ error: 'ব্যবহারকারী সক্রিয় নন।' });
     return;

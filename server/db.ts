@@ -1,9 +1,15 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { seedDemoDataIfNeeded } from './seedDemo.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const isServerless = Boolean(
+  process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME'],
+);
+const DATA_DIR = isServerless
+  ? path.join(os.tmpdir(), 'ddf-news-data')
+  : path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
