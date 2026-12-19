@@ -578,81 +578,168 @@ export async function listPublicNewsFromSupabase(params: {
   limit: number;
 }): Promise<{ items: Array<Record<string, unknown>>; total: number; page: number; totalPages: number }> {
   const sb = requireClient();
-  await promoteSupabaseScheduledNews();
+  await promoteSupabaseScheduledNews().catch((err) => {
+    console.warn('Supabase promoteSupabaseScheduledNews skipped in listPublicNews:', err?.message || err);
+  });
+
+  const safePage = Number.isFinite(params.page) && params.page >= 1 ? Math.floor(params.page) : 1;
+  const safeLimit =
+    Number.isFinite(params.limit) && params.limit >= 1 ? Math.min(50, Math.floor(params.limit)) : 18;
 
   let categoryIds: number[] | null = null;
   if (params.categorySlug) {
-    const { data: cat } = await sb
+    const { data: cat, error: catErr } = await sb
       .from('categories')
       .select('id')
       .eq('slug', params.categorySlug)
       .maybeSingle();
-    if (!cat?.id) {
-      return { items: [], total: 0, page: params.page, totalPages: 1 };
+    if (catErr) {
+      console.error('Supabase category slug lookup failed:', {
+        slug: params.categorySlug,
+        code: catErr.code,
+        message: catErr.message,
+      });
     }
-    const { data: children } = await sb
+    if (!cat?.id) {
+      return { items: [], total: 0, page: safePage, totalPages: 1 };
+    }
+    const { data: children, error: childErr } = await sb
       .from('categories')
       .select('id')
       .eq('parent_id', cat.id);
+    if (childErr) {
+      console.warn('Supabase child categories lookup failed:', childErr.message);
+    }
     categoryIds = [Number(cat.id), ...(children || []).map((c) => Number(c.id))];
   }
 
-  let query = sb
-    .from('news')
-    .select(PUBLIC_NEWS_LIST_SELECT, { count: 'exact' })
-    .eq('status', 'published');
+  const from = (safePage - 1) * safeLimit;
+  const to = from + safeLimit - 1;
 
-  if (categoryIds) {
-    query = query.in('category_id', categoryIds);
-  }
-  if (params.location) {
-    const term = safeLikeTerm(params.location);
-    if (term) {
-      query = query.ilike('location', `%${term}%`);
+  const buildQuery = (selectClause: string) => {
+    let query = sb
+      .from('news')
+      .select(selectClause, { count: 'exact' })
+      .eq('status', 'published');
+
+    if (categoryIds) {
+      query = query.in('category_id', categoryIds);
     }
-  }
-  if (params.q) {
-    const term = safeLikeTerm(params.q);
-    if (term) {
-      query = query.or(`title.ilike.%${term}%,summary.ilike.%${term}%,location.ilike.%${term}%`);
+    if (params.location) {
+      const term = safeLikeTerm(params.location);
+      if (term) {
+        query = query.ilike('location', `%${term}%`);
+      }
     }
-  }
-  if (params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date)) {
-    query = query
-      .gte('published_at', `${params.date}T00:00:00.000Z`)
-      .lte('published_at', `${params.date}T23:59:59.999Z`);
-  }
-  if (params.newsType && ['article', 'video', 'photo'].includes(params.newsType)) {
-    query = query.eq('news_type', params.newsType);
-  }
-  if (params.featured) {
-    query = query.eq('is_featured', true);
-  }
-  if (params.important) {
-    query = query.eq('is_important', true);
-  }
+    if (params.q) {
+      const term = safeLikeTerm(params.q);
+      if (term) {
+        const quoted = term.replace(/["\\]/g, ' ');
+        query = query.or(`title.ilike.%${quoted}%,summary.ilike.%${quoted}%,location.ilike.%${quoted}%`);
+      }
+    }
+    if (params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date)) {
+      query = query
+        .gte('published_at', `${params.date}T00:00:00.000Z`)
+        .lte('published_at', `${params.date}T23:59:59.999Z`);
+    }
+    if (params.newsType && ['article', 'video', 'photo'].includes(params.newsType)) {
+      query = query.eq('news_type', params.newsType);
+    }
+    if (params.featured) {
+      query = query.eq('is_featured', true);
+    }
+    if (params.important) {
+      query = query.eq('is_important', true);
+    }
 
-  if (params.sort === 'popular') {
-    query = query
-      .order('view_count', { ascending: false })
-      .order('published_at', { ascending: false, nullsFirst: false });
-  } else {
-    query = query
-      .order('published_at', { ascending: false, nullsFirst: false })
-      .order('id', { ascending: false });
-  }
+    if (params.sort === 'popular') {
+      query = query
+        .order('view_count', { ascending: false })
+        .order('published_at', { ascending: false, nullsFirst: false });
+    } else {
+      query = query
+        .order('published_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: false });
+    }
 
-  const from = (params.page - 1) * params.limit;
-  const to = from + params.limit - 1;
-  const { data, count, error } = await query.range(from, to);
-  if (error) throw error;
+    return query.range(from, to);
+  };
+
+  let { data, count, error } = await buildQuery(PUBLIC_NEWS_LIST_SELECT);
+
+  // Fallback: if embedded PostgREST joins (categories/reporters FK or reporter permissions) fail,
+  // retry with a flat news select and hydrate category/reporter metadata separately.
+  if (error) {
+    console.error('Supabase public news joined query failed:', {
+      code: error.code,
+      message: error.message,
+      details: error.details,
+      hint: error.hint,
+    });
+
+    const flatRes = await buildQuery('*');
+    if (flatRes.error) {
+      console.error('Supabase public news flat fallback query failed:', {
+        code: flatRes.error.code,
+        message: flatRes.error.message,
+        details: flatRes.error.details,
+        hint: flatRes.error.hint,
+      });
+      throw flatRes.error;
+    }
+
+    const rawRows = (flatRes.data || []) as unknown as Array<Record<string, unknown>>;
+    const catIds = Array.from(
+      new Set(rawRows.map((r) => Number(r['category_id'])).filter((id) => Number.isFinite(id) && id > 0)),
+    );
+    const repIds = Array.from(
+      new Set(rawRows.map((r) => Number(r['reporter_id'])).filter((id) => Number.isFinite(id) && id > 0)),
+    );
+
+    const [catMapRes, repMapRes] = await Promise.all([
+      catIds.length > 0
+        ? sb.from('categories').select('id, parent_id, name_bn, name_en, slug').in('id', catIds)
+        : Promise.resolve({ data: [], error: null }),
+      repIds.length > 0
+        ? sb.from('reporters').select('id, name, designation, avatar_url, bio').in('id', repIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const catById = new Map<number, Record<string, unknown>>();
+    if (!catMapRes.error && catMapRes.data) {
+      for (const c of catMapRes.data as Array<Record<string, unknown>>) {
+        catById.set(Number(c['id']), c);
+      }
+    }
+    const repById = new Map<number, Record<string, unknown>>();
+    if (!repMapRes.error && repMapRes.data) {
+      for (const r of repMapRes.data as Array<Record<string, unknown>>) {
+        repById.set(Number(r['id']), r);
+      }
+    }
+
+    const total = Number(flatRes.count || 0);
+    return {
+      items: rawRows.map((row) =>
+        flattenNewsRow({
+          ...row,
+          categories: catById.get(Number(row['category_id'])) || null,
+          reporters: repById.get(Number(row['reporter_id'])) || null,
+        }),
+      ),
+      total,
+      page: safePage,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+    };
+  }
 
   const total = Number(count || 0);
   return {
     items: (data || []).map((row) => flattenNewsRow(row as unknown as Record<string, unknown>)),
     total,
-    page: params.page,
-    totalPages: Math.max(1, Math.ceil(total / params.limit)),
+    page: safePage,
+    totalPages: Math.max(1, Math.ceil(total / safeLimit)),
   };
 }
 

@@ -628,8 +628,10 @@ export function createApp(): express.Express {
       const featured = req.query.featured === '1';
       const important = req.query.important === '1';
       const sort = req.query.sort === 'popular' ? 'popular' : 'latest';
-      const page = Math.max(1, Number(req.query.page || 1));
-      const limit = Math.min(50, Math.max(1, Number(req.query.limit || 18)));
+      const rawPage = Number(req.query.page || 1);
+      const rawLimit = Number(req.query.limit || 18);
+      const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+      const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(50, Math.floor(rawLimit)) : 18;
       const offset = (page - 1) * limit;
 
       if (isServerSupabaseConfigured()) {
