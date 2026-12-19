@@ -57,7 +57,9 @@ import {
   deleteCommentInSupabase,
   deleteMediaInSupabase,
   deleteNewsInSupabase,
+  deleteUserInSupabase,
   findSupabaseUserByEmail,
+  findSupabaseUserById,
   getAdminAnalyticsFromSupabase,
   getAdsAnalyticsFromSupabase,
   getArticleDetailFromSupabase,
@@ -2533,13 +2535,35 @@ export function createApp(): express.Express {
     }
   });
 
-  app.put('/api/admin/users/:id', ...requireSystemAdmin, async (req: AuthRequest, res) => {
+  async function handleAdminUpdateUser(
+    req: AuthRequest,
+    res: express.Response,
+    opts: { allowRoleChange: boolean },
+  ): Promise<void> {
     try {
       const rawId = String(req.params.id || '').trim();
-      const role = ['super_admin', 'admin', 'editor', 'reporter'].includes(req.body?.role)
-        ? (req.body.role as UserRole)
-        : undefined;
-      const status = ['active', 'suspended'].includes(req.body?.status) ? req.body.status : undefined;
+      if (!rawId) {
+        res.status(400).json({ error: 'সঠিক ইউজার আইডি প্রদান করুন।' });
+        return;
+      }
+
+      const role =
+        opts.allowRoleChange &&
+        ['super_admin', 'admin', 'editor', 'reporter'].includes(req.body?.role)
+          ? (req.body.role as UserRole)
+          : undefined;
+      const rawStatus = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
+      const status: 'active' | 'suspended' | undefined =
+        rawStatus === 'active'
+          ? 'active'
+          : rawStatus === 'suspended' || rawStatus === 'disabled'
+            ? 'suspended'
+            : undefined;
+
+      if (!role && !status) {
+        res.status(400).json({ error: 'হালনাগাদ করার জন্য সঠিক ভূমিকা বা অবস্থা নির্বাচন করুন।' });
+        return;
+      }
 
       if (role === 'super_admin' && req.user!.role !== 'super_admin') {
         res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য কাউকে সুপার অ্যাডমিন করতে পারেন।' });
@@ -2547,31 +2571,160 @@ export function createApp(): express.Express {
       }
 
       if (isServerSupabaseConfigured()) {
-        const ownSbUser = await findSupabaseUserByEmail(req.user!.email);
-        if (ownSbUser && ownSbUser.id === rawId && status === 'suspended') {
-          res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত করা যাবে না।' });
+        const target = await findSupabaseUserById(rawId);
+        if (!target) {
+          res.status(404).json({ error: 'ব্যবহারকারী খুঁজে পাওয়া যায়নি।' });
           return;
         }
-        await updateUserInSupabase(rawId, { role, status });
-        res.json({ ok: true });
+        const isSelf = target.email.toLowerCase() === req.user!.email.toLowerCase();
+        if (isSelf && status === 'suspended') {
+          res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত বা নিষ্ক্রিয় করা যাবে না।' });
+          return;
+        }
+        if (isSelf && role && role !== target.role) {
+          res.status(400).json({ error: 'নিজের ভূমিকা (Role) পরিবর্তন করা যাবে না।' });
+          return;
+        }
+        if (target.role === 'super_admin' && req.user!.role !== 'super_admin') {
+          res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য সুপার অ্যাডমিন অ্যাকাউন্ট পরিচালনা করতে পারেন।' });
+          return;
+        }
+
+        const result = await updateUserInSupabase(rawId, { role, status });
+        // Keep local SQLite mirror in sync so existing sessions reflect role/status changes immediately
+        if (role) {
+          db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE LOWER(email) = LOWER(?)").run(
+            role,
+            result.email,
+          );
+        }
+        if (status) {
+          db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE LOWER(email) = LOWER(?)").run(
+            status,
+            result.email,
+          );
+        }
+        res.json({ ok: true, authSynced: result.authSynced });
         return;
       }
 
       const id = Number(rawId);
-      if (id === req.user!.id && status === 'suspended') {
-        res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত করা যাবে না।' });
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'অবৈধ ইউজার আইডি।' });
         return;
       }
+      const target = db
+        .prepare('SELECT id, email, role, status FROM users WHERE id = ? LIMIT 1')
+        .get(id) as { id: number; email: string; role: UserRole; status: string } | undefined;
+      if (!target) {
+        res.status(404).json({ error: 'ব্যবহারকারী খুঁজে পাওয়া যায়নি।' });
+        return;
+      }
+      const isSelf = target.id === req.user!.id || target.email.toLowerCase() === req.user!.email.toLowerCase();
+      if (isSelf && status === 'suspended') {
+        res.status(400).json({ error: 'নিজের অ্যাকাউন্ট স্থগিত বা নিষ্ক্রিয় করা যাবে না।' });
+        return;
+      }
+      if (isSelf && role && role !== target.role) {
+        res.status(400).json({ error: 'নিজের ভূমিকা (Role) পরিবর্তন করা যাবে না।' });
+        return;
+      }
+      if (target.role === 'super_admin' && req.user!.role !== 'super_admin') {
+        res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য সুপার অ্যাডমিন অ্যাকাউন্ট পরিচালনা করতে পারেন।' });
+        return;
+      }
+
       if (role) {
         db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?").run(role, id);
       }
       if (status) {
         db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+        db.prepare('UPDATE reporters SET is_active = ? WHERE user_id = ?').run(status === 'active' ? 1 : 0, id);
       }
       res.json({ ok: true });
     } catch (err) {
       console.error('Update user error:', err);
       res.status(500).json({ error: 'ব্যবহারকারীর তথ্য হালনাগাদ করা যায়নি।' });
+    }
+  }
+
+  app.put('/api/admin/users/:id', ...requireSystemAdmin, async (req: AuthRequest, res) => {
+    await handleAdminUpdateUser(req, res, { allowRoleChange: true });
+  });
+
+  app.post('/api/admin/users/:id/status', ...requireSystemAdmin, async (req: AuthRequest, res) => {
+    await handleAdminUpdateUser(req, res, { allowRoleChange: false });
+  });
+
+  app.delete('/api/admin/users/:id', ...requireSystemAdmin, async (req: AuthRequest, res) => {
+    try {
+      const rawId = String(req.params.id || '').trim();
+      if (!rawId) {
+        res.status(400).json({ error: 'সঠিক ইউজার আইডি প্রদান করুন।' });
+        return;
+      }
+
+      if (isServerSupabaseConfigured()) {
+        const target = await findSupabaseUserById(rawId);
+        if (!target) {
+          res.status(404).json({ error: 'ব্যবহারকারী খুঁজে পাওয়া যায়নি।' });
+          return;
+        }
+        if (target.email.toLowerCase() === req.user!.email.toLowerCase()) {
+          res.status(400).json({ error: 'নিজের অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
+          return;
+        }
+        if (target.role === 'super_admin' && req.user!.role !== 'super_admin') {
+          res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য সুপার অ্যাডমিন অ্যাকাউন্ট মুছে ফেলতে পারেন।' });
+          return;
+        }
+
+        const result = await deleteUserInSupabase(rawId);
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+
+        // Remove matching local SQLite mirror so any cached session tokens fail immediately
+        const localMirror = db
+          .prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
+          .get(result.deletedEmail) as { id: number } | undefined;
+        if (localMirror) {
+          db.prepare('DELETE FROM reporters WHERE user_id = ?').run(localMirror.id);
+          db.prepare('DELETE FROM users WHERE id = ?').run(localMirror.id);
+        }
+
+        res.json({ ok: true, authDeleted: result.authDeleted });
+        return;
+      }
+
+      const id = Number(rawId);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'অবৈধ ইউজার আইডি।' });
+        return;
+      }
+      const target = db
+        .prepare('SELECT id, email, role FROM users WHERE id = ? LIMIT 1')
+        .get(id) as { id: number; email: string; role: UserRole } | undefined;
+      if (!target) {
+        res.status(404).json({ error: 'ব্যবহারকারী খুঁজে পাওয়া যায়নি।' });
+        return;
+      }
+      if (target.id === req.user!.id || target.email.toLowerCase() === req.user!.email.toLowerCase()) {
+        res.status(400).json({ error: 'নিজের অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
+        return;
+      }
+      if (target.role === 'super_admin' && req.user!.role !== 'super_admin') {
+        res.status(403).json({ error: 'কেবলমাত্র সুপার অ্যাডমিন অন্য সুপার অ্যাডমিন অ্যাকাউন্ট মুছে ফেলতে পারেন।' });
+        return;
+      }
+
+      db.prepare('DELETE FROM reporters WHERE user_id = ?').run(id);
+      db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete user error:', err);
+      res.status(500).json({ error: 'ব্যবহারকারী মুছে ফেলা যায়নি।' });
     }
   });
 

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Ban,
   BarChart3,
   Briefcase,
   Check,
+  CheckCircle2,
   Edit3,
   ExternalLink,
   FolderTree,
@@ -20,6 +22,7 @@ import {
   Play,
   Plus,
   Radio,
+  Search,
   Settings,
   Share2,
   Trash2,
@@ -134,7 +137,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
 
   // Users Management
   const [usersList, setUsersList] = useState<
-    Array<{ id: number; email: string; full_name: string; role: UserRole; status: string; created_at: string }>
+    Array<{ id: number | string; email: string; full_name: string; role: UserRole; status: string; created_at: string }>
   >([]);
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserName, setNewUserName] = useState('');
@@ -142,6 +145,15 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   const [newUserRole, setNewUserRole] = useState<UserRole>('reporter');
   const [newUserDesignation, setNewUserDesignation] = useState('নিজস্ব প্রতিবেদক');
   const [newUserLocation, setNewUserLocation] = useState('দেওয়ানগঞ্জ');
+  const [userSearch, setUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
+  const [userActionId, setUserActionId] = useState<string | null>(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState<{
+    id: number | string;
+    full_name: string;
+    email: string;
+    role: UserRole;
+  } | null>(null);
 
   // Advertisers Management
   const [advertisersList, setAdvertisersList] = useState<Advertiser[]>([]);
@@ -442,14 +454,77 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     notify(true, 'নতুন অ্যাকাউন্ট তৈরি হয়েছে।');
   };
 
-  const handleUpdateUserRoleStatus = async (id: number, role: UserRole, status: string) => {
-    const res = await authFetch(`/api/admin/users/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ role, status }),
-    });
-    if (res.ok) {
+  const handleUpdateUserRoleStatus = async (id: number | string, role: UserRole, status: string) => {
+    const key = String(id);
+    setUserActionId(key);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(key)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ role, status }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(false, d.error || 'ব্যবহারকারীর তথ্য হালনাগাদ করা যায়নি।');
+        return;
+      }
       await loadTabData();
       notify(true, 'ব্যবহারকারীর তথ্য হালনাগাদ হয়েছে।');
+    } catch {
+      notify(false, 'নেটওয়ার্ক সমস্যার কারণে হালনাগাদ করা যায়নি।');
+    } finally {
+      setUserActionId(null);
+    }
+  };
+
+  const handleSetUserStatus = async (id: number | string, status: 'active' | 'suspended') => {
+    const key = String(id);
+    setUserActionId(key);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(key)}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(false, d.error || 'ব্যবহারকারীর অবস্থা পরিবর্তন করা যায়নি।');
+        return;
+      }
+      await loadTabData();
+      await refreshPortal();
+      notify(
+        true,
+        status === 'suspended'
+          ? 'ব্যবহারকারীর অ্যাকাউন্ট স্থগিত (Disable) করা হয়েছে।'
+          : 'ব্যবহারকারীর অ্যাকাউন্ট পুনরায় সক্রিয় করা হয়েছে।',
+      );
+    } catch {
+      notify(false, 'নেটওয়ার্ক সমস্যার কারণে অবস্থা পরিবর্তন করা যায়নি।');
+    } finally {
+      setUserActionId(null);
+    }
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!confirmDeleteUser) return;
+    const key = String(confirmDeleteUser.id);
+    setUserActionId(key);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(key)}`, {
+        method: 'DELETE',
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(false, d.error || 'ব্যবহারকারী মুছে ফেলা যায়নি।');
+        return;
+      }
+      setConfirmDeleteUser(null);
+      await loadTabData();
+      await refreshPortal();
+      notify(true, 'ব্যবহারকারীর অ্যাকাউন্ট স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+    } catch {
+      notify(false, 'নেটওয়ার্ক সমস্যার কারণে মুছে ফেলা যায়নি।');
+    } finally {
+      setUserActionId(null);
     }
   };
 
@@ -2349,63 +2424,252 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
                 </button>
               </form>
 
-              <div className="bg-white border border-neutral-200 overflow-x-auto">
-                <table className="w-full text-sm text-left">
-                  <thead className="bg-neutral-50 border-b border-neutral-200 text-xs text-neutral-600">
-                    <tr>
-                      <th className="py-3 px-4">নাম</th>
-                      <th className="py-3 px-4">ইমেইল</th>
-                      <th className="py-3 px-4">ভূমিকা (Role)</th>
-                      <th className="py-3 px-4">অবস্থা</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-neutral-200">
-                    {usersList.map((u) => (
-                      <tr key={u.id}>
-                        <td className="py-3 px-4 font-semibold">{u.full_name}</td>
-                        <td className="py-3 px-4 text-xs text-neutral-600">{u.email}</td>
-                        <td className="py-3 px-4">
-                          <select
-                            value={u.role}
-                            disabled={u.id === user?.id}
-                            onChange={(e) => handleUpdateUserRoleStatus(u.id, e.target.value as UserRole, u.status)}
-                            className="border border-neutral-300 px-2 py-1 text-xs bg-white"
-                          >
-                            <option value="reporter">reporter</option>
-                            <option value="editor">editor</option>
-                            <option value="admin">admin</option>
-                            <option value="super_admin">super_admin</option>
-                          </select>
-                        </td>
-                        <td className="py-3 px-4">
-                          <button
-                            type="button"
-                            disabled={u.id === user?.id}
-                            onClick={() =>
-                              handleUpdateUserRoleStatus(
-                                u.id,
-                                u.role,
-                                u.status === 'active' ? 'suspended' : 'active',
-                              )
-                            }
-                            className={`px-2.5 py-1 text-xs font-semibold ${
-                              u.status === 'active'
-                                ? 'bg-emerald-700 text-white'
-                                : 'bg-red-700 text-white'
-                            } disabled:opacity-50`}
-                          >
-                            {u.status === 'active' ? 'সক্রিয়' : 'স্থগিত'}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              {/* Search & Status Filter */}
+              {(() => {
+                const activeCount = usersList.filter((u) => u.status === 'active').length;
+                const suspendedCount = usersList.filter((u) => u.status !== 'active').length;
+                const term = userSearch.trim().toLowerCase();
+                const filteredUsers = usersList.filter((u) => {
+                  const matchesStatus =
+                    userStatusFilter === 'all' ||
+                    (userStatusFilter === 'active' ? u.status === 'active' : u.status !== 'active');
+                  const matchesQuery =
+                    !term ||
+                    u.full_name.toLowerCase().includes(term) ||
+                    u.email.toLowerCase().includes(term) ||
+                    u.role.toLowerCase().includes(term);
+                  return matchesStatus && matchesQuery;
+                });
+
+                return (
+                  <div className="space-y-4">
+                    <div className="bg-white border border-neutral-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="relative flex-1 max-w-sm">
+                        <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-2.5" />
+                        <input
+                          type="search"
+                          value={userSearch}
+                          onChange={(e) => setUserSearch(e.target.value)}
+                          placeholder="নাম, ইমেইল বা ভূমিকা দিয়ে খুঁজুন..."
+                          className="w-full border border-neutral-300 pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-red-700"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setUserStatusFilter('all')}
+                          className={`px-3 py-1.5 border transition-colors ${
+                            userStatusFilter === 'all'
+                              ? 'bg-neutral-950 text-white border-neutral-950'
+                              : 'bg-white text-neutral-700 border-neutral-300 hover:border-neutral-950'
+                          }`}
+                        >
+                          সকল ({toBengaliDigits(usersList.length)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setUserStatusFilter('active')}
+                          className={`px-3 py-1.5 border transition-colors ${
+                            userStatusFilter === 'active'
+                              ? 'bg-emerald-700 text-white border-emerald-700'
+                              : 'bg-white text-neutral-700 border-neutral-300 hover:border-emerald-700'
+                          }`}
+                        >
+                          সক্রিয় ({toBengaliDigits(activeCount)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setUserStatusFilter('suspended')}
+                          className={`px-3 py-1.5 border transition-colors ${
+                            userStatusFilter === 'suspended'
+                              ? 'bg-red-700 text-white border-red-700'
+                              : 'bg-white text-neutral-700 border-neutral-300 hover:border-red-700'
+                          }`}
+                        >
+                          স্থগিত ({toBengaliDigits(suspendedCount)})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-neutral-200 overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-neutral-50 border-b border-neutral-200 text-xs text-neutral-600">
+                          <tr>
+                            <th className="py-3 px-4">নাম</th>
+                            <th className="py-3 px-4">ইমেইল</th>
+                            <th className="py-3 px-4">ভূমিকা (Role)</th>
+                            <th className="py-3 px-4">অবস্থা</th>
+                            <th className="py-3 px-4 text-right">অ্যাকশন</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-neutral-200">
+                          {filteredUsers.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="py-8 px-4 text-center text-sm text-neutral-500">
+                                কোনো ব্যবহারকারী পাওয়া যায়নি।
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredUsers.map((u) => {
+                              const isSelf =
+                                String(u.id) === String(user?.id) ||
+                                u.email.toLowerCase() === (user?.email || '').toLowerCase();
+                              const protectedSuperAdmin =
+                                u.role === 'super_admin' && user?.role !== 'super_admin';
+                              const cannotManage = isSelf || protectedSuperAdmin;
+                              const isBusy = userActionId === String(u.id);
+
+                              return (
+                                <tr key={String(u.id)} className={u.status !== 'active' ? 'bg-red-50/40' : ''}>
+                                  <td className="py-3 px-4 font-semibold whitespace-nowrap">
+                                    <span>{u.full_name}</span>
+                                    {isSelf && (
+                                      <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold bg-neutral-900 text-white">
+                                        আপনি
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-4 text-xs text-neutral-600 whitespace-nowrap">{u.email}</td>
+                                  <td className="py-3 px-4">
+                                    <select
+                                      value={u.role}
+                                      disabled={cannotManage || isBusy}
+                                      onChange={(e) =>
+                                        handleUpdateUserRoleStatus(u.id, e.target.value as UserRole, u.status)
+                                      }
+                                      className="border border-neutral-300 px-2 py-1 text-xs bg-white disabled:opacity-50"
+                                    >
+                                      <option value="reporter">reporter</option>
+                                      <option value="editor">editor</option>
+                                      <option value="admin">admin</option>
+                                      {(user?.role === 'super_admin' || u.role === 'super_admin') && (
+                                        <option value="super_admin">super_admin</option>
+                                      )}
+                                    </select>
+                                  </td>
+                                  <td className="py-3 px-4 whitespace-nowrap">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold ${
+                                        u.status === 'active'
+                                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                          : 'bg-red-100 text-red-800 border border-red-200'
+                                      }`}
+                                    >
+                                      {u.status === 'active' ? 'সক্রিয়' : 'স্থগিত / নিষ্ক্রিয়'}
+                                    </span>
+                                  </td>
+                                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-2">
+                                      {u.status === 'active' ? (
+                                        <button
+                                          type="button"
+                                          disabled={cannotManage || isBusy}
+                                          onClick={() => handleSetUserStatus(u.id, 'suspended')}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-amber-600 text-amber-800 bg-amber-50 hover:bg-amber-600 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                          title="অ্যাকাউন্ট সাসপেন্ড / নিষ্ক্রিয় করুন"
+                                        >
+                                          <Ban className="w-3.5 h-3.5" />
+                                          সাসপেন্ড
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={cannotManage || isBusy}
+                                          onClick={() => handleSetUserStatus(u.id, 'active')}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-emerald-700 text-emerald-800 bg-emerald-50 hover:bg-emerald-700 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                          title="অ্যাকাউন্ট পুনরায় সক্রিয় করুন"
+                                        >
+                                          <CheckCircle2 className="w-3.5 h-3.5" />
+                                          সক্রিয় করুন
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={cannotManage || isBusy}
+                                        onClick={() =>
+                                          setConfirmDeleteUser({
+                                            id: u.id,
+                                            full_name: u.full_name,
+                                            email: u.email,
+                                            role: u.role,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-red-700 text-red-700 bg-white hover:bg-red-700 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                        title="ব্যবহারকারী স্থায়ীভাবে মুছে ফেলুন"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        ডিলিট
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
       </div>
+
+      {confirmDeleteUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => {
+            if (userActionId !== String(confirmDeleteUser.id)) {
+              setConfirmDeleteUser(null);
+            }
+          }}
+        >
+          <div
+            className="bg-white border border-neutral-300 max-w-md w-full p-6 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-neutral-200 pb-3 mb-4">
+              <div>
+                <h3 className="text-lg font-bold text-neutral-950">ব্যবহারকারী মুছে ফেলুন</h3>
+                <p className="text-xs text-neutral-500 mt-0.5">এই কাজটি পূর্বাবস্থায় ফেরানো যাবে না।</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteUser(null)}
+                disabled={userActionId === String(confirmDeleteUser.id)}
+                className="p-1 text-neutral-500 hover:text-neutral-900"
+                aria-label="বন্ধ করুন"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-sm text-neutral-800 leading-relaxed mb-5">
+              আপনি কি নিশ্চিতভাবে <strong>{confirmDeleteUser.full_name}</strong> ({confirmDeleteUser.email}) অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলতে চান? এই ব্যবহারকারীর প্রকাশিত সংবাদগুলো অক্ষত থাকবে।
+            </p>
+            <div className="flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteUser(null)}
+                disabled={userActionId === String(confirmDeleteUser.id)}
+                className="px-4 py-2 text-sm font-semibold border border-neutral-300 text-neutral-800 hover:bg-neutral-100 disabled:opacity-50"
+              >
+                বাতিল
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteUser}
+                disabled={userActionId === String(confirmDeleteUser.id)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold bg-red-700 hover:bg-red-800 text-white disabled:opacity-60"
+              >
+                <Trash2 className="w-4 h-4" />
+                {userActionId === String(confirmDeleteUser.id) ? 'মুছে ফেলা হচ্ছে...' : 'স্থায়ীভাবে মুছে ফেলুন'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {editingNews !== undefined && (
         <NewsEditorModal

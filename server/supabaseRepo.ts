@@ -1781,25 +1781,117 @@ export async function createUserInSupabase(input: {
   return { ok: true, id: userId };
 }
 
+export async function findSupabaseUserById(id: string): Promise<{
+  id: string;
+  auth_uid: string | null;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  status: string;
+} | null> {
+  const sb = requireClient();
+  const { data, error } = await sb
+    .from('users')
+    .select('id, auth_uid, email, full_name, role, status')
+    .eq('id', id)
+    .maybeSingle();
+  if (error || !data) return null;
+  return {
+    id: String(data.id),
+    auth_uid: data.auth_uid ? String(data.auth_uid) : null,
+    email: String(data.email),
+    full_name: String(data.full_name),
+    role: data.role as UserRole,
+    status: String(data.status),
+  };
+}
+
 export async function updateUserInSupabase(
   id: string,
-  updates: { role?: UserRole; status?: string },
-): Promise<void> {
+  updates: { role?: UserRole; status?: 'active' | 'suspended' },
+): Promise<{ email: string; authSynced: boolean }> {
   const sb = requireClient();
+  const existing = await findSupabaseUserById(id);
+  if (!existing) {
+    throw new Error('USER_NOT_FOUND');
+  }
+
   const payload: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (updates.role) payload['role'] = updates.role;
   if (updates.status) payload['status'] = updates.status;
+
   const { error } = await sb.from('users').update(payload).eq('id', id);
   if (error) throw error;
 
-  if (updates.role) {
-    const { data: uRow } = await sb.from('users').select('auth_uid').eq('id', id).maybeSingle();
-    if (uRow?.auth_uid) {
-      await sb.auth.admin
-        .updateUserById(String(uRow.auth_uid), { app_metadata: { role: updates.role } })
-        .catch(() => {});
+  if (updates.status) {
+    await sb
+      .from('reporters')
+      .update({ is_active: updates.status === 'active' })
+      .eq('user_id', id);
+  }
+
+  let authSynced = false;
+  if (existing.auth_uid && (updates.role || updates.status)) {
+    const authPayload: Record<string, unknown> = {};
+    if (updates.role) {
+      authPayload['app_metadata'] = { role: updates.role };
+    }
+    if (updates.status === 'suspended') {
+      // Ban user in Supabase Auth (~100 years) to immediately block sign-in/refresh
+      authPayload['ban_duration'] = '876000h';
+    } else if (updates.status === 'active') {
+      authPayload['ban_duration'] = 'none';
+    }
+    const { error: authErr } = await sb.auth.admin.updateUserById(existing.auth_uid, authPayload);
+    if (authErr) {
+      console.warn('Supabase Auth updateUserById warning:', authErr.message);
+    } else {
+      authSynced = true;
     }
   }
+
+  return { email: existing.email, authSynced };
+}
+
+export async function deleteUserInSupabase(
+  id: string,
+): Promise<{ ok: true; deletedEmail: string; authDeleted: boolean } | { ok: false; statusCode: number; error: string }> {
+  const sb = requireClient();
+  const existing = await findSupabaseUserById(id);
+  if (!existing) {
+    return { ok: false, statusCode: 404, error: 'ব্যবহারকারী খুঁজে পাওয়া যায়নি।' };
+  }
+
+  let authDeleted = false;
+  if (existing.auth_uid) {
+    const { error: authDelErr } = await sb.auth.admin.deleteUser(existing.auth_uid);
+    if (authDelErr) {
+      const msg = String(authDelErr.message || '').toLowerCase();
+      const status = Number((authDelErr as { status?: number }).status || 0);
+      // Tolerate already-removed Auth users so orphaned profile rows can still be cleaned up
+      if (status !== 404 && !msg.includes('not found')) {
+        console.error('Supabase Auth deleteUser failed:', authDelErr.message);
+        return {
+          ok: false,
+          statusCode: 500,
+          error: 'Supabase Auth থেকে ব্যবহারকারী মুছে ফেলা যায়নি।',
+        };
+      }
+    } else {
+      authDeleted = true;
+    }
+  }
+
+  // Remove linked reporter record (published news articles remain preserved via ON DELETE SET NULL)
+  await sb.from('reporters').delete().eq('user_id', id);
+
+  const { error: delErr } = await sb.from('users').delete().eq('id', id);
+  if (delErr) {
+    console.error('Supabase users table delete failed:', delErr.message);
+    return { ok: false, statusCode: 500, error: 'ব্যবহারকারীর প্রোফাইল মুছে ফেলা যায়নি।' };
+  }
+
+  return { ok: true, deletedEmail: existing.email, authDeleted };
 }
 
 export async function upsertSupabaseSettings(
