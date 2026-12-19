@@ -1354,27 +1354,86 @@ export async function listAdminNewsFromSupabase(params: {
   q: string;
 }): Promise<Array<Record<string, unknown>>> {
   const sb = requireClient();
-  await promoteSupabaseScheduledNews();
+  await promoteSupabaseScheduledNews().catch((err) => {
+    console.warn('Supabase promoteSupabaseScheduledNews skipped in listAdminNews:', err?.message || err);
+  });
 
-  let query = sb
-    .from('news')
-    .select(NEWS_SELECT_WITH_JOINS)
-    .order('updated_at', { ascending: false })
-    .order('id', { ascending: false })
-    .limit(200);
+  const buildQuery = (selectClause: string) => {
+    let query = sb
+      .from('news')
+      .select(selectClause)
+      .order('updated_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(200);
 
-  if (params.status && ['draft', 'pending', 'published', 'scheduled', 'rejected'].includes(params.status)) {
-    query = query.eq('status', params.status);
+    if (params.status && ['draft', 'pending', 'published', 'scheduled', 'rejected'].includes(params.status)) {
+      query = query.eq('status', params.status);
+    }
+    if (params.q) {
+      const term = safeLikeTerm(params.q);
+      if (term) {
+        const quoted = term.replace(/["\\]/g, ' ');
+        query = query.or(`title.ilike.%${quoted}%,location.ilike.%${quoted}%`);
+      }
+    }
+    return query;
+  };
+
+  const { data, error } = await buildQuery(NEWS_SELECT_WITH_JOINS);
+  if (!error) {
+    return (data || []).map((row) => flattenNewsRow(row as unknown as Record<string, unknown>));
   }
-  if (params.q) {
-    const term = safeLikeTerm(params.q);
-    if (term) {
-      query = query.or(`title.ilike.%${term}%,location.ilike.%${term}%`);
+
+  console.error('Supabase admin news joined query failed:', {
+    code: error.code,
+    message: error.message,
+    details: error.details,
+  });
+
+  const flatRes = await buildQuery('*');
+  if (flatRes.error) {
+    console.error('Supabase admin news flat fallback query failed:', {
+      code: flatRes.error.code,
+      message: flatRes.error.message,
+      details: flatRes.error.details,
+    });
+    throw flatRes.error;
+  }
+
+  const rawRows = (flatRes.data || []) as unknown as Array<Record<string, unknown>>;
+  const catIds = Array.from(
+    new Set(rawRows.map((r) => Number(r['category_id'])).filter((id) => Number.isFinite(id) && id > 0)),
+  );
+  const repIds = Array.from(
+    new Set(rawRows.map((r) => Number(r['reporter_id'])).filter((id) => Number.isFinite(id) && id > 0)),
+  );
+  const [catMapRes, repMapRes] = await Promise.all([
+    catIds.length > 0
+      ? sb.from('categories').select('id, parent_id, name_bn, name_en, slug').in('id', catIds)
+      : Promise.resolve({ data: [], error: null }),
+    repIds.length > 0
+      ? sb.from('reporters').select('id, name, designation, avatar_url, bio').in('id', repIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+  const catById = new Map<number, Record<string, unknown>>();
+  if (!catMapRes.error && catMapRes.data) {
+    for (const c of catMapRes.data as Array<Record<string, unknown>>) {
+      catById.set(Number(c['id']), c);
     }
   }
-  const { data, error } = await query;
-  if (error) throw error;
-  return (data || []).map((row) => flattenNewsRow(row as unknown as Record<string, unknown>));
+  const repById = new Map<number, Record<string, unknown>>();
+  if (!repMapRes.error && repMapRes.data) {
+    for (const r of repMapRes.data as Array<Record<string, unknown>>) {
+      repById.set(Number(r['id']), r);
+    }
+  }
+  return rawRows.map((r) =>
+    flattenNewsRow({
+      ...r,
+      categories: catById.get(Number(r['category_id'])) || null,
+      reporters: repById.get(Number(r['reporter_id'])) || null,
+    }),
+  );
 }
 
 export async function createCategoryInSupabase(input: {
@@ -1640,19 +1699,71 @@ export async function listReportersFromSupabase(): Promise<Array<Record<string, 
     sb.from('reporters').select('*, users(email, role, status)').order('id', { ascending: false }),
     sb.from('news').select('reporter_id'),
   ]);
-  if (repRes.error) throw repRes.error;
+
   const counts = new Map<number, number>();
-  for (const n of newsRes.data || []) {
-    if (!n.reporter_id) continue;
-    const rid = Number(n.reporter_id);
-    counts.set(rid, (counts.get(rid) || 0) + 1);
+  if (!newsRes.error) {
+    for (const n of newsRes.data || []) {
+      if (!n.reporter_id) continue;
+      const rid = Number(n.reporter_id);
+      counts.set(rid, (counts.get(rid) || 0) + 1);
+    }
+  } else {
+    console.warn('Supabase news count lookup skipped in listReporters:', newsRes.error.message);
   }
-  return (repRes.data || []).map((r) => {
-    const u = (r.users || null) as unknown as { email?: string; role?: string; status?: string } | null;
-    const { users: _u, ...rest } = r as Record<string, unknown>;
+
+  if (!repRes.error) {
+    return (repRes.data || []).map((r) => {
+      const u = (r.users || null) as unknown as { email?: string; role?: string; status?: string } | null;
+      const { users: _u, ...rest } = r as Record<string, unknown>;
+      return {
+        ...normalizeReporter(rest),
+        user_email: u?.email || (typeof rest['email'] === 'string' ? rest['email'] : null),
+        user_role: u?.role || null,
+        user_status: u?.status || null,
+        articles_count: counts.get(Number(rest['id'])) || 0,
+      };
+    });
+  }
+
+  console.warn('Supabase reporters joined query failed, falling back to flat query:', {
+    code: repRes.error.code,
+    message: repRes.error.message,
+  });
+
+  const flatRes = await sb.from('reporters').select('*').order('id', { ascending: false });
+  if (flatRes.error) {
+    console.error('Supabase reporters flat fallback query failed:', {
+      code: flatRes.error.code,
+      message: flatRes.error.message,
+      details: flatRes.error.details,
+    });
+    throw flatRes.error;
+  }
+
+  const rawRows = (flatRes.data || []) as Array<Record<string, unknown>>;
+  const userIds = Array.from(
+    new Set(
+      rawRows
+        .map((r) => (r['user_id'] ? String(r['user_id']) : ''))
+        .filter((uid) => Boolean(uid)),
+    ),
+  );
+
+  const userById = new Map<string, { email?: string; role?: string; status?: string }>();
+  if (userIds.length > 0) {
+    const usersRes = await sb.from('users').select('id, email, role, status').in('id', userIds);
+    if (!usersRes.error && usersRes.data) {
+      for (const u of usersRes.data as Array<{ id: string; email?: string; role?: string; status?: string }>) {
+        userById.set(String(u.id), u);
+      }
+    }
+  }
+
+  return rawRows.map((rest) => {
+    const u = rest['user_id'] ? userById.get(String(rest['user_id'])) || null : null;
     return {
       ...normalizeReporter(rest),
-      user_email: u?.email || null,
+      user_email: u?.email || (typeof rest['email'] === 'string' ? rest['email'] : null),
       user_role: u?.role || null,
       user_status: u?.status || null,
       articles_count: counts.get(Number(rest['id'])) || 0,
@@ -1745,7 +1856,20 @@ export async function listUsersAndReportersFromSupabase(): Promise<{
     sb.from('users').select('id, email, full_name, role, status, avatar_url, created_at').order('created_at', { ascending: true }),
     sb.from('reporters').select('*').order('id', { ascending: false }),
   ]);
-  if (usersRes.error) throw usersRes.error;
+  if (usersRes.error) {
+    console.error('Supabase list users failed:', {
+      code: usersRes.error.code,
+      message: usersRes.error.message,
+      details: usersRes.error.details,
+    });
+    throw usersRes.error;
+  }
+  if (repsRes.error) {
+    console.warn('Supabase list reporters failed:', {
+      code: repsRes.error.code,
+      message: repsRes.error.message,
+    });
+  }
   return {
     users: (usersRes.data || []) as Array<Record<string, unknown>>,
     reporters: (repsRes.data || []).map((r) => normalizeReporter(r as Record<string, unknown>)),
@@ -1762,15 +1886,37 @@ export async function createUserInSupabase(input: {
   phone: string;
 }): Promise<{ ok: true; id: string } | { ok: false; statusCode: number; error: string }> {
   const sb = requireClient();
+  const normalizedEmail = input.email.trim().toLowerCase();
   const { data: authData, error: authErr } = await sb.auth.admin.createUser({
-    email: input.email,
+    email: normalizedEmail,
     password: input.password,
     email_confirm: true,
-    user_metadata: { full_name: input.full_name },
+    user_metadata: {
+      full_name: input.full_name,
+      designation: input.designation,
+      beat_location: input.beat_location,
+      phone: input.phone,
+    },
     app_metadata: { role: input.role },
   });
   if (authErr || !authData?.user) {
-    return { ok: false, statusCode: 409, error: 'এই ইমেইল দিয়ে ইতিমধ্যেই অ্যাকাউন্ট তৈরি করা আছে।' };
+    const msg = String(authErr?.message || '').toLowerCase();
+    console.error('Supabase auth.admin.createUser failed:', {
+      status: authErr?.status,
+      code: authErr?.code,
+      message: authErr?.message,
+    });
+    if (msg.includes('already') || msg.includes('exists') || msg.includes('duplicate')) {
+      return { ok: false, statusCode: 409, error: 'এই ইমেইল দিয়ে ইতিমধ্যেই অ্যাকাউন্ট তৈরি করা আছে।' };
+    }
+    if (msg.includes('password')) {
+      return { ok: false, statusCode: 400, error: 'পাসওয়ার্ডটি গ্রহণযোগ্য নয়। আরও শক্তিশালী পাসওয়ার্ড দিন।' };
+    }
+    return {
+      ok: false,
+      statusCode: 500,
+      error: 'Supabase Auth-এ ব্যবহারকারী তৈরি করা যায়নি। SUPABASE_SERVICE_ROLE_KEY যাচাই করুন।',
+    };
   }
 
   const { data: userRow, error: userErr } = await sb
@@ -1778,7 +1924,7 @@ export async function createUserInSupabase(input: {
     .upsert(
       {
         auth_uid: authData.user.id,
-        email: input.email,
+        email: normalizedEmail,
         full_name: input.full_name,
         role: input.role,
         status: 'active',
@@ -1788,11 +1934,47 @@ export async function createUserInSupabase(input: {
     .select('id')
     .single();
   if (userErr || !userRow) {
+    console.error('Supabase public.users upsert failed:', {
+      code: userErr?.code,
+      message: userErr?.message,
+      details: userErr?.details,
+    });
+    // Avoid leaving an orphaned auth.users record that causes 409 on retry
+    await sb.auth.admin.deleteUser(authData.user.id).catch(() => {});
+    const code = String(userErr?.code || '');
+    if (code === '42P01') {
+      return {
+        ok: false,
+        statusCode: 500,
+        error: 'Supabase-এ public.users টেবিলটি নেই। প্রথমে সম্পূর্ণ SQL স্কিমা মাইগ্রেশন রান করুন।',
+      };
+    }
+    if (code === '42501') {
+      return {
+        ok: false,
+        statusCode: 500,
+        error: 'public.users টেবিলে পারমিশন নেই। service_role GRANT ও RLS স্ক্রিপ্ট রান করুন।',
+      };
+    }
     return { ok: false, statusCode: 500, error: 'ব্যবহারকারী প্রোফাইল সংরক্ষণ করা যায়নি।' };
   }
 
   const userId = String(userRow.id);
-  await Promise.all([
+  let { data: existingRep } = await sb
+    .from('reporters')
+    .select('id')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!existingRep?.id) {
+    const byEmail = await sb
+      .from('reporters')
+      .select('id')
+      .ilike('email', normalizedEmail)
+      .maybeSingle();
+    existingRep = byEmail.data;
+  }
+
+  const ops: Array<PromiseLike<unknown>> = [
     sb.from('profiles').upsert(
       {
         user_id: userId,
@@ -1802,16 +1984,35 @@ export async function createUserInSupabase(input: {
       },
       { onConflict: 'user_id' },
     ),
-    sb.from('reporters').insert({
-      user_id: userId,
-      name: input.full_name,
-      designation: input.designation,
-      beat_location: input.beat_location,
-      email: input.email,
-      phone: input.phone,
-      is_active: true,
-    }),
-  ]);
+  ];
+  if (existingRep?.id) {
+    ops.push(
+      sb
+        .from('reporters')
+        .update({
+          user_id: userId,
+          name: input.full_name,
+          designation: input.designation,
+          beat_location: input.beat_location,
+          phone: input.phone,
+          is_active: true,
+        })
+        .eq('id', existingRep.id),
+    );
+  } else {
+    ops.push(
+      sb.from('reporters').insert({
+        user_id: userId,
+        name: input.full_name,
+        designation: input.designation,
+        beat_location: input.beat_location,
+        email: normalizedEmail,
+        phone: input.phone,
+        is_active: true,
+      }),
+    );
+  }
+  await Promise.all(ops);
   return { ok: true, id: userId };
 }
 

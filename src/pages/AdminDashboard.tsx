@@ -277,7 +277,12 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     }
     if (tab === 'reporters') {
       const res = await authFetch('/api/admin/reporters');
-      if (res.ok) setReportersList((await res.json()).items || []);
+      if (res.ok) {
+        setReportersList((await res.json()).items || []);
+      } else {
+        const d = await res.json().catch(() => ({}));
+        notify(false, d.error || 'প্রতিবেদক তালিকা লোড করা যায়নি।');
+      }
     }
     if (tab === 'users' && isSystemAdmin) {
       const res = await authFetch('/api/admin/users');
