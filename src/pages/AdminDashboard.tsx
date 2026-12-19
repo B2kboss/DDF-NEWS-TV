@@ -212,6 +212,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   const [settingsForm, setSettingsForm] = useState<Record<string, string>>({});
   const [socialForm, setSocialForm] = useState(socialLinks);
   const logoFileRef = useRef<HTMLInputElement>(null);
+  const lastSyncedSettingsRef = useRef<Record<string, string> | null>(null);
 
   useDocumentSEO({
     title: 'অ্যাডমিন ড্যাশবোর্ড | DDF NEWS',
@@ -220,8 +221,25 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   });
 
   useEffect(() => {
-    setSettingsForm({ ...settings });
-    setSocialForm(socialLinks);
+    const incoming = { ...settings } as Record<string, string>;
+    const prevSynced = lastSyncedSettingsRef.current;
+    if (!prevSynced) {
+      lastSyncedSettingsRef.current = incoming;
+      setSettingsForm(incoming);
+    } else {
+      setSettingsForm((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(incoming)) {
+          const isDirty = prev[k] !== undefined && prev[k] !== prevSynced[k];
+          if (!isDirty) {
+            next[k] = v;
+          }
+        }
+        return next;
+      });
+      lastSyncedSettingsRef.current = incoming;
+    }
+    setSocialForm((prev) => (prev.length === 0 ? socialLinks : prev));
   }, [settings, socialLinks]);
 
   const notify = (ok: boolean, text: string) => {
@@ -713,7 +731,11 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
       const d = await res.json().catch(() => ({}));
       if (res.ok) {
         if (d.settings && typeof d.settings === 'object') {
-          setSettingsForm((prev) => ({ ...prev, ...d.settings }));
+          const saved = { ...settingsForm, ...(d.settings as Record<string, string>) };
+          lastSyncedSettingsRef.current = saved;
+          setSettingsForm(saved);
+        } else {
+          lastSyncedSettingsRef.current = { ...settingsForm };
         }
         await refreshPortal();
         notify(true, 'সেটিংস সংরক্ষিত হয়েছে।');

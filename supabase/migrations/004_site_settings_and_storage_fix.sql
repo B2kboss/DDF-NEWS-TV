@@ -65,6 +65,29 @@ CREATE POLICY "Service role manage social links"
   USING (TRUE)
   WITH CHECK (TRUE);
 
+-- 2B. Ensure public.reporters permissions (PII-safe public read + service_role full access)
+GRANT ALL ON TABLE public.reporters TO service_role;
+GRANT SELECT (id, user_id, name, designation, beat_location, avatar_url, bio, is_active, created_at)
+  ON TABLE public.reporters TO anon, authenticated;
+
+ALTER TABLE public.reporters ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Public read active reporters" ON public.reporters;
+DROP POLICY IF EXISTS "Public read reporters" ON public.reporters;
+CREATE POLICY "Public read active reporters"
+  ON public.reporters
+  FOR SELECT
+  TO anon, authenticated
+  USING (is_active = TRUE);
+
+DROP POLICY IF EXISTS "Service role manage reporters" ON public.reporters;
+CREATE POLICY "Service role manage reporters"
+  ON public.reporters
+  FOR ALL
+  TO service_role
+  USING (TRUE)
+  WITH CHECK (TRUE);
+
 -- 3. Ensure public Storage bucket 'news-media' exists for logo & news image uploads
 INSERT INTO storage.buckets (id, name, public)
 VALUES ('news-media', 'news-media', TRUE)
