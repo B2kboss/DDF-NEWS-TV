@@ -73,6 +73,9 @@ export function initializeDatabase(): void {
       phone TEXT DEFAULT '',
       avatar_url TEXT DEFAULT '',
       bio TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('pending', 'active', 'suspended', 'reported', 'rejected')),
+      status_reason TEXT DEFAULT '',
+      status_updated_at TEXT DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -275,6 +278,19 @@ export function initializeDatabase(): void {
   const catCols = db.prepare('PRAGMA table_info(categories)').all() as Array<{ name: string }>;
   if (!catCols.some((col) => col.name === 'parent_id')) {
     db.exec('ALTER TABLE categories ADD COLUMN parent_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;');
+  }
+
+  // Safe migration for existing databases lacking moderation status columns on reporters
+  const repCols = db.prepare('PRAGMA table_info(reporters)').all() as Array<{ name: string }>;
+  if (!repCols.some((col) => col.name === 'status')) {
+    db.exec("ALTER TABLE reporters ADD COLUMN status TEXT NOT NULL DEFAULT 'active';");
+    db.exec("UPDATE reporters SET status = CASE WHEN is_active = 0 THEN 'suspended' ELSE 'active' END;");
+  }
+  if (!repCols.some((col) => col.name === 'status_reason')) {
+    db.exec("ALTER TABLE reporters ADD COLUMN status_reason TEXT DEFAULT '';");
+  }
+  if (!repCols.some((col) => col.name === 'status_updated_at')) {
+    db.exec("ALTER TABLE reporters ADD COLUMN status_updated_at TEXT DEFAULT '';");
   }
 
   // Safe non-destructive migration for existing advertisements table lacking new positions/columns

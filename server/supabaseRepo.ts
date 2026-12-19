@@ -76,10 +76,22 @@ function normalizeCategory(row: Record<string, unknown>): Record<string, unknown
   };
 }
 
+const VALID_REPORTER_STATUSES = new Set(['pending', 'active', 'suspended', 'reported', 'rejected']);
+
 function normalizeReporter(row: Record<string, unknown>): Record<string, unknown> {
+  const isActive = boolToInt(row['is_active']);
+  const rawStatus = typeof row['status'] === 'string' ? row['status'].trim().toLowerCase() : '';
+  const status = VALID_REPORTER_STATUSES.has(rawStatus)
+    ? rawStatus
+    : isActive === 1
+      ? 'active'
+      : 'suspended';
   return {
     ...row,
-    is_active: boolToInt(row['is_active']),
+    is_active: isActive,
+    status,
+    status_reason: row['status_reason'] || '',
+    status_updated_at: row['status_updated_at'] || '',
     avatar_url: row['avatar_url'] || '',
     bio: row['bio'] || '',
     email: row['email'] || '',
@@ -1651,6 +1663,28 @@ export async function listReportersFromSupabase(): Promise<Array<Record<string, 
 export async function updateReporterInSupabase(id: number, input: Record<string, unknown>): Promise<void> {
   const sb = requireClient();
   const { error } = await sb.from('reporters').update(input).eq('id', id);
+  if (!error) return;
+  const errMsg = String(error.message || '').toLowerCase();
+  if (
+    (errMsg.includes('status') || errMsg.includes('status_reason') || errMsg.includes('status_updated_at')) &&
+    (errMsg.includes('column') || errMsg.includes('schema cache'))
+  ) {
+    const { status: _s, status_reason: _sr, status_updated_at: _su, ...fallbackPayload } = input;
+    if (Object.keys(fallbackPayload).length === 0) {
+      throw new Error(
+        'public.reporters টেবিলে status কলামটি নেই। প্রথমে Migration 003 SQL স্ক্রিপ্টটি Supabase SQL Editor-এ রান করুন।',
+      );
+    }
+    const { error: retryErr } = await sb.from('reporters').update(fallbackPayload).eq('id', id);
+    if (retryErr) throw retryErr;
+    return;
+  }
+  throw error;
+}
+
+export async function deleteReporterInSupabase(id: number): Promise<void> {
+  const sb = requireClient();
+  const { error } = await sb.from('reporters').delete().eq('id', id);
   if (error) throw error;
 }
 
@@ -1901,19 +1935,38 @@ export async function upsertSupabaseSettings(
   const sb = requireClient();
   if (settingsEntries.length > 0) {
     const nowIso = new Date().toISOString();
-    const { error } = await sb
+    let { error } = await sb
       .from('site_settings')
       .upsert(
         settingsEntries.map((e) => ({ key: e.key, value: e.value, updated_at: nowIso })),
         { onConflict: 'key' },
       );
-    if (error) throw error;
+    if (error && String(error.message || '').toLowerCase().includes('updated_at')) {
+      const retry = await sb
+        .from('site_settings')
+        .upsert(
+          settingsEntries.map((e) => ({ key: e.key, value: e.value })),
+          { onConflict: 'key' },
+        );
+      error = retry.error;
+    }
+    if (error) {
+      console.error('Supabase site_settings upsert failed:', {
+        code: error.code,
+        message: error.message,
+        details: error.details,
+      });
+      throw error;
+    }
   }
   for (const s of socialLinks) {
-    await sb
+    const { error: socialErr } = await sb
       .from('social_links')
       .update({ url: s.url, is_active: s.is_active })
       .eq('id', s.id);
+    if (socialErr) {
+      console.warn('Supabase social_links update skipped:', socialErr.message);
+    }
   }
   return getSupabaseSettingsMap();
 }

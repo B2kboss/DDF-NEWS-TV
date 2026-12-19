@@ -21,6 +21,8 @@ export interface Category {
   is_active: number;
 }
 
+export type ReporterStatus = 'pending' | 'active' | 'suspended' | 'reported' | 'rejected';
+
 export interface Reporter {
   id: number;
   user_id: number | null;
@@ -31,6 +33,9 @@ export interface Reporter {
   phone?: string;
   avatar_url: string;
   bio: string;
+  status?: ReporterStatus;
+  status_reason?: string;
+  status_updated_at?: string;
   is_active: number;
 }
 

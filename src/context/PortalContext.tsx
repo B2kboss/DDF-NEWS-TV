@@ -116,6 +116,29 @@ async function fetchPublicCategoriesFallback(): Promise<Category[]> {
   }
 }
 
+async function fetchPublicSettingsFallback(): Promise<Record<string, string>> {
+  if (!isSupabaseConfigured || !supabaseClient) return {};
+  try {
+    const { data, error } = await supabaseClient.from('site_settings').select('key, value');
+    if (error || !Array.isArray(data)) {
+      if (error) {
+        console.warn('Supabase site_settings fallback query failed:', error.message);
+      }
+      return {};
+    }
+    const map: Record<string, string> = {};
+    for (const row of data as Array<{ key?: unknown; value?: unknown }>) {
+      if (typeof row.key === 'string' && row.key.trim()) {
+        map[row.key] = typeof row.value === 'string' ? row.value : String(row.value ?? '');
+      }
+    }
+    return map;
+  } catch (err) {
+    console.warn('Supabase site_settings fallback fetch error:', err);
+    return {};
+  }
+}
+
 export function PortalProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<SiteSettings>(DEFAULT_SETTINGS);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -130,7 +153,12 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
       const res = await fetch('/api/public/bootstrap', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
-        setSettings({ ...DEFAULT_SETTINGS, ...(data.settings || {}) });
+        const rawSettings = (data.settings || {}) as Record<string, string>;
+        const mergedSettings =
+          Object.keys(rawSettings).length > 0
+            ? { ...DEFAULT_SETTINGS, ...rawSettings }
+            : { ...DEFAULT_SETTINGS, ...(await fetchPublicSettingsFallback()) };
+        setSettings(mergedSettings);
         const rawCats = Array.isArray(data.categories) ? data.categories : [];
         let normalizedCats = rawCats.map((c: Record<string, unknown>) => normalizeCategoryItem(c));
         if (normalizedCats.length === 0) {
@@ -150,9 +178,13 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
           await new Promise((resolve) => window.setTimeout(resolve, 1200));
           return refreshPortal(attempt + 1);
         }
-        const fallbackCats = await fetchPublicCategoriesFallback();
-        if (fallbackCats.length > 0) {
-          setCategories(fallbackCats);
+        const [fallbackCats, fallbackSettings] = await Promise.all([
+          fetchPublicCategoriesFallback(),
+          fetchPublicSettingsFallback(),
+        ]);
+        if (fallbackCats.length > 0) setCategories(fallbackCats);
+        if (Object.keys(fallbackSettings).length > 0) {
+          setSettings({ ...DEFAULT_SETTINGS, ...fallbackSettings });
         }
       }
     } catch (err) {
@@ -161,9 +193,13 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
         await new Promise((resolve) => window.setTimeout(resolve, 1200));
         return refreshPortal(attempt + 1);
       }
-      const fallbackCats = await fetchPublicCategoriesFallback();
-      if (fallbackCats.length > 0) {
-        setCategories(fallbackCats);
+      const [fallbackCats, fallbackSettings] = await Promise.all([
+        fetchPublicCategoriesFallback(),
+        fetchPublicSettingsFallback(),
+      ]);
+      if (fallbackCats.length > 0) setCategories(fallbackCats);
+      if (Object.keys(fallbackSettings).length > 0) {
+        setSettings({ ...DEFAULT_SETTINGS, ...fallbackSettings });
       }
     } finally {
       setLoading(false);

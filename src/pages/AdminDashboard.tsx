@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Edit3,
   ExternalLink,
+  Flag,
   FolderTree,
   Globe,
   Image as ImageIcon,
@@ -30,6 +31,7 @@ import {
   UserCheck,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { usePortal } from '../context/PortalContext.tsx';
@@ -47,6 +49,7 @@ import type {
   MediaItem,
   NewsItem,
   Reporter,
+  ReporterStatus,
   UserRole,
 } from '../types/news.ts';
 
@@ -134,6 +137,11 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     Array<Reporter & { user_email?: string; user_status?: string; articles_count?: number }>
   >([]);
   const [editingReporter, setEditingReporter] = useState<Reporter | null>(null);
+  const [reporterStatusFilter, setReporterStatusFilter] = useState<'all' | ReporterStatus>('all');
+  const [reporterActionId, setReporterActionId] = useState<number | null>(null);
+  const [confirmDeleteReporter, setConfirmDeleteReporter] = useState<
+    (Reporter & { user_email?: string }) | null
+  >(null);
 
   // Users Management
   const [usersList, setUsersList] = useState<
@@ -404,9 +412,23 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     notify(true, 'বিভাগ মুছে ফেলা হয়েছে।');
   };
 
+  const getEffectiveReporterStatus = (r: Reporter): ReporterStatus => {
+    if (
+      r.status === 'pending' ||
+      r.status === 'active' ||
+      r.status === 'suspended' ||
+      r.status === 'reported' ||
+      r.status === 'rejected'
+    ) {
+      return r.status;
+    }
+    return r.is_active === 1 ? 'active' : 'suspended';
+  };
+
   const handleSaveReporter = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingReporter) return;
+    const nextStatus = getEffectiveReporterStatus(editingReporter);
     const res = await authFetch(`/api/admin/reporters/${editingReporter.id}`, {
       method: 'PUT',
       body: JSON.stringify({
@@ -415,16 +437,67 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
         beat_location: editingReporter.beat_location,
         phone: editingReporter.phone || '',
         bio: editingReporter.bio || '',
-        is_active: editingReporter.is_active === 1,
+        status: nextStatus,
+        status_reason: editingReporter.status_reason || '',
+        is_active: nextStatus === 'active',
       }),
     });
+    const d = await res.json().catch(() => ({}));
     if (res.ok) {
       setEditingReporter(null);
       await loadTabData();
       await refreshPortal();
       notify(true, 'প্রতিবেদকের তথ্য হালনাগাদ হয়েছে।');
     } else {
-      notify(false, 'প্রতিবেদকের তথ্য সংরক্ষণ করা যায়নি।');
+      notify(false, d.error || 'প্রতিবেদকের তথ্য সংরক্ষণ করা যায়নি।');
+    }
+  };
+
+  const handleSetReporterStatus = async (reporter: Reporter, status: ReporterStatus) => {
+    setReporterActionId(reporter.id);
+    try {
+      const res = await authFetch(`/api/admin/reporters/${reporter.id}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(false, d.error || 'প্রতিবেদকের স্ট্যাটাস পরিবর্তন করা যায়নি।');
+        return;
+      }
+      await loadTabData();
+      await refreshPortal();
+      const labelMap: Record<ReporterStatus, string> = {
+        active: 'সক্রিয় করা হয়েছে',
+        pending: 'অপেক্ষমাণ করা হয়েছে',
+        suspended: 'সাসপেন্ড করা হয়েছে',
+        reported: 'রিপোর্ট করা হয়েছে',
+        rejected: 'রিজেক্ট করা হয়েছে',
+      };
+      notify(true, `${reporter.name}-কে ${labelMap[status]}।`);
+    } finally {
+      setReporterActionId(null);
+    }
+  };
+
+  const handleConfirmDeleteReporter = async () => {
+    if (!confirmDeleteReporter) return;
+    setReporterActionId(confirmDeleteReporter.id);
+    try {
+      const res = await authFetch(`/api/admin/reporters/${confirmDeleteReporter.id}`, {
+        method: 'DELETE',
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(false, d.error || 'প্রতিবেদক মুছে ফেলা যায়নি।');
+        return;
+      }
+      setConfirmDeleteReporter(null);
+      await loadTabData();
+      await refreshPortal();
+      notify(true, 'প্রতিবেদক স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+    } finally {
+      setReporterActionId(null);
     }
   };
 
@@ -632,15 +705,23 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/admin/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ settings: settingsForm, socialLinks: socialForm }),
-    });
-    if (res.ok) {
-      await refreshPortal();
-      notify(true, 'সেটিংস সংরক্ষিত হয়েছে।');
-    } else {
-      notify(false, 'সেটিংস সংরক্ষণ করা যায়নি।');
+    try {
+      const res = await authFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ settings: settingsForm, socialLinks: socialForm }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (d.settings && typeof d.settings === 'object') {
+          setSettingsForm((prev) => ({ ...prev, ...d.settings }));
+        }
+        await refreshPortal();
+        notify(true, 'সেটিংস সংরক্ষিত হয়েছে।');
+      } else {
+        notify(false, d.error || 'সেটিংস সংরক্ষণ করা যায়নি।');
+      }
+    } catch {
+      notify(false, 'সার্ভারের সাথে সংযোগ করা যায়নি। আবার চেষ্টা করুন।');
     }
   };
 
@@ -1172,146 +1253,271 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
           )}
 
           {/* 5. REPORTER MANAGEMENT */}
-          {tab === 'reporters' && (
-            <div className="space-y-6">
-              {editingReporter && isSystemAdmin && (
-                <form onSubmit={handleSaveReporter} className="bg-white border border-neutral-200 p-5 space-y-4">
-                  <div className="flex items-center justify-between border-b border-neutral-200 pb-2">
-                    <h2 className="text-sm font-bold text-neutral-950">প্রতিবেদকের প্রোফাইল সম্পাদনা</h2>
-                    <button
-                      type="button"
-                      onClick={() => setEditingReporter(null)}
-                      className="text-xs text-neutral-500 hover:text-neutral-950"
-                    >
-                      বাতিল
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    <input
-                      type="text"
-                      required
-                      value={editingReporter.name}
-                      onChange={(e) => setEditingReporter({ ...editingReporter, name: e.target.value })}
-                      placeholder="নাম *"
-                      className="border border-neutral-300 px-3 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      value={editingReporter.designation}
-                      onChange={(e) =>
-                        setEditingReporter({ ...editingReporter, designation: e.target.value })
-                      }
-                      placeholder="পদবি"
-                      className="border border-neutral-300 px-3 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      value={editingReporter.beat_location}
-                      onChange={(e) =>
-                        setEditingReporter({ ...editingReporter, beat_location: e.target.value })
-                      }
-                      placeholder="কর্মস্থল / এলাকা"
-                      className="border border-neutral-300 px-3 py-2 text-sm"
-                    />
-                    <input
-                      type="text"
-                      value={editingReporter.phone || ''}
-                      onChange={(e) => setEditingReporter({ ...editingReporter, phone: e.target.value })}
-                      placeholder="ফোন"
-                      className="border border-neutral-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <textarea
-                    rows={2}
-                    value={editingReporter.bio || ''}
-                    onChange={(e) => setEditingReporter({ ...editingReporter, bio: e.target.value })}
-                    placeholder="সংক্ষিপ্ত পরিচিতি"
-                    className="w-full border border-neutral-300 px-3 py-2 text-sm"
-                  />
-                  <div className="flex items-center justify-between">
-                    <label className="inline-flex items-center gap-2 text-xs font-semibold">
+          {tab === 'reporters' && (() => {
+            const statusMeta: Record<ReporterStatus, { label: string; className: string }> = {
+              active: { label: 'সক্রিয়', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+              pending: { label: 'অপেক্ষমাণ', className: 'bg-amber-50 text-amber-800 border-amber-200' },
+              suspended: { label: 'সাসপেন্ড', className: 'bg-red-50 text-red-700 border-red-200' },
+              reported: { label: 'রিপোর্টকৃত', className: 'bg-orange-50 text-orange-800 border-orange-200' },
+              rejected: { label: 'রিজেক্ট', className: 'bg-neutral-100 text-neutral-700 border-neutral-300' },
+            };
+            const filteredReporters = reportersList.filter((r) =>
+              reporterStatusFilter === 'all' ? true : getEffectiveReporterStatus(r) === reporterStatusFilter,
+            );
+            const countByStatus = (st: ReporterStatus) =>
+              reportersList.filter((r) => getEffectiveReporterStatus(r) === st).length;
+
+            return (
+              <div className="space-y-5">
+                {editingReporter && isSystemAdmin && (
+                  <form onSubmit={handleSaveReporter} className="bg-white border border-neutral-200 p-5 space-y-4">
+                    <div className="flex items-center justify-between border-b border-neutral-200 pb-2">
+                      <h2 className="text-sm font-bold text-neutral-950">প্রতিবেদকের প্রোফাইল ও স্ট্যাটাস সম্পাদনা</h2>
+                      <button
+                        type="button"
+                        onClick={() => setEditingReporter(null)}
+                        className="text-xs text-neutral-500 hover:text-neutral-950"
+                      >
+                        বাতিল
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                       <input
-                        type="checkbox"
-                        checked={editingReporter.is_active === 1}
+                        type="text"
+                        required
+                        value={editingReporter.name}
+                        onChange={(e) => setEditingReporter({ ...editingReporter, name: e.target.value })}
+                        placeholder="নাম *"
+                        className="border border-neutral-300 px-3 py-2 text-sm"
+                      />
+                      <input
+                        type="text"
+                        value={editingReporter.designation}
                         onChange={(e) =>
+                          setEditingReporter({ ...editingReporter, designation: e.target.value })
+                        }
+                        placeholder="পদবি"
+                        className="border border-neutral-300 px-3 py-2 text-sm"
+                      />
+                      <input
+                        type="text"
+                        value={editingReporter.beat_location}
+                        onChange={(e) =>
+                          setEditingReporter({ ...editingReporter, beat_location: e.target.value })
+                        }
+                        placeholder="কর্মস্থল / এলাকা"
+                        className="border border-neutral-300 px-3 py-2 text-sm"
+                      />
+                      <input
+                        type="text"
+                        value={editingReporter.phone || ''}
+                        onChange={(e) => setEditingReporter({ ...editingReporter, phone: e.target.value })}
+                        placeholder="ফোন"
+                        className="border border-neutral-300 px-3 py-2 text-sm"
+                      />
+                      <select
+                        value={getEffectiveReporterStatus(editingReporter)}
+                        onChange={(e) => {
+                          const nextStatus = e.target.value as ReporterStatus;
                           setEditingReporter({
                             ...editingReporter,
-                            is_active: e.target.checked ? 1 : 0,
-                          })
-                        }
-                        className="accent-red-700"
+                            status: nextStatus,
+                            is_active: nextStatus === 'active' ? 1 : 0,
+                          });
+                        }}
+                        className="border border-neutral-300 px-3 py-2 text-sm bg-white"
+                      >
+                        <option value="active">সক্রিয়</option>
+                        <option value="pending">অপেক্ষমাণ</option>
+                        <option value="suspended">সাসপেন্ড</option>
+                        <option value="reported">রিপোর্টকৃত</option>
+                        <option value="rejected">রিজেক্ট</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      <textarea
+                        rows={2}
+                        value={editingReporter.bio || ''}
+                        onChange={(e) => setEditingReporter({ ...editingReporter, bio: e.target.value })}
+                        placeholder="সংক্ষিপ্ত পরিচিতি"
+                        className="w-full border border-neutral-300 px-3 py-2 text-sm"
                       />
-                      প্রতিবেদক সক্রিয়
-                    </label>
-                    <button
-                      type="submit"
-                      className="bg-red-700 hover:bg-red-800 text-white px-5 py-2 text-xs font-semibold"
-                    >
-                      হালনাগাদ সংরক্ষণ করুন
-                    </button>
-                  </div>
-                </form>
-              )}
+                      <textarea
+                        rows={2}
+                        value={editingReporter.status_reason || ''}
+                        onChange={(e) =>
+                          setEditingReporter({ ...editingReporter, status_reason: e.target.value })
+                        }
+                        placeholder="স্ট্যাটাস পরিবর্তনের কারণ (সাসপেন্ড/রিপোর্ট/রিজেক্ট নোট - ঐচ্ছিক)"
+                        className="w-full border border-neutral-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="submit"
+                        className="bg-red-700 hover:bg-red-800 text-white px-5 py-2 text-xs font-semibold"
+                      >
+                        হালনাগাদ সংরক্ষণ করুন
+                      </button>
+                    </div>
+                  </form>
+                )}
 
-              <div className="bg-white border border-neutral-200 overflow-x-auto">
-                <table className="w-full text-sm text-left">
-                  <thead className="bg-neutral-50 border-b border-neutral-200 text-xs text-neutral-600">
-                    <tr>
-                      <th className="py-3 px-4">প্রতিবেদক</th>
-                      <th className="py-3 px-4">পদবি ও এলাকা</th>
-                      <th className="py-3 px-4">যোগাযোগ</th>
-                      <th className="py-3 px-4 text-right">প্রতিবেদন</th>
-                      <th className="py-3 px-4">অবস্থা</th>
-                      {isSystemAdmin && <th className="py-3 px-4 text-right">সম্পাদনা</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-neutral-200">
-                    {reportersList.length === 0 ? (
+                <div className="flex flex-wrap items-center gap-2 bg-white border border-neutral-200 p-3">
+                  {(
+                    [
+                      ['all', `সকল (${toBengaliDigits(reportersList.length)})`],
+                      ['active', `সক্রিয় (${toBengaliDigits(countByStatus('active'))})`],
+                      ['pending', `অপেক্ষমাণ (${toBengaliDigits(countByStatus('pending'))})`],
+                      ['suspended', `সাসপেন্ড (${toBengaliDigits(countByStatus('suspended'))})`],
+                      ['reported', `রিপোর্টকৃত (${toBengaliDigits(countByStatus('reported'))})`],
+                      ['rejected', `রিজেক্ট (${toBengaliDigits(countByStatus('rejected'))})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setReporterStatusFilter(key)}
+                      className={`px-3 py-1.5 text-xs font-semibold border transition-colors ${
+                        reporterStatusFilter === key
+                          ? 'bg-neutral-950 text-white border-neutral-950'
+                          : 'bg-white text-neutral-700 border-neutral-300 hover:bg-neutral-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="bg-white border border-neutral-200 overflow-x-auto">
+                  <table className="w-full text-sm text-left">
+                    <thead className="bg-neutral-50 border-b border-neutral-200 text-xs text-neutral-600">
                       <tr>
-                        <td colSpan={6} className="py-8 text-center text-xs text-neutral-500">
-                          কোনো প্রতিবেদক পাওয়া যায়নি। ইউজার ম্যানেজমেন্ট থেকে নতুন প্রতিবেদক তৈরি করুন।
-                        </td>
+                        <th className="py-3 px-4">প্রতিবেদক</th>
+                        <th className="py-3 px-4">পদবি ও এলাকা</th>
+                        <th className="py-3 px-4">যোগাযোগ</th>
+                        <th className="py-3 px-4 text-right">প্রতিবেদন</th>
+                        <th className="py-3 px-4">স্ট্যাটাস</th>
+                        {isSystemAdmin && <th className="py-3 px-4 text-right">অ্যাকশন</th>}
                       </tr>
-                    ) : (
-                      reportersList.map((r) => (
-                        <tr key={r.id} className="hover:bg-neutral-50">
-                          <td className="py-3 px-4 font-semibold text-neutral-900">{r.name}</td>
-                          <td className="py-3 px-4 text-xs text-neutral-600">
-                            {r.designation} · {r.beat_location}
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200">
+                      {filteredReporters.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-xs text-neutral-500">
+                            এই ফিল্টারে কোনো প্রতিবেদক পাওয়া যায়নি।
                           </td>
-                          <td className="py-3 px-4 text-xs text-neutral-600">
-                            {r.user_email || r.email || '-'} {r.phone ? `· ${r.phone}` : ''}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
-                            {toBengaliDigits(r.articles_count || 0)}
-                          </td>
-                          <td className="py-3 px-4 text-xs font-semibold">
-                            {r.is_active ? (
-                              <span className="text-emerald-700">সক্রিয়</span>
-                            ) : (
-                              <span className="text-red-700">নিষ্ক্রিয়</span>
-                            )}
-                          </td>
-                          {isSystemAdmin && (
-                            <td className="py-3 px-4 text-right">
-                              <button
-                                type="button"
-                                onClick={() => setEditingReporter(r)}
-                                className="p-1.5 text-neutral-700 hover:text-red-700"
-                                title="সম্পাদনা"
-                              >
-                                <Edit3 className="w-4 h-4" />
-                              </button>
-                            </td>
-                          )}
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ) : (
+                        filteredReporters.map((r) => {
+                          const st = getEffectiveReporterStatus(r);
+                          const badge = statusMeta[st];
+                          const busy = reporterActionId === r.id;
+                          return (
+                            <tr key={r.id} className="hover:bg-neutral-50">
+                              <td className="py-3 px-4">
+                                <div className="font-semibold text-neutral-900">{r.name}</div>
+                                {r.status_reason && (
+                                  <div className="text-[11px] text-neutral-500 mt-0.5 max-w-xs truncate" title={r.status_reason}>
+                                    নোট: {r.status_reason}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-xs text-neutral-600">
+                                {r.designation} · {r.beat_location}
+                              </td>
+                              <td className="py-3 px-4 text-xs text-neutral-600">
+                                {r.user_email || r.email || '-'} {r.phone ? `· ${r.phone}` : ''}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {toBengaliDigits(r.articles_count || 0)}
+                              </td>
+                              <td className="py-3 px-4 text-xs">
+                                <span className={`inline-block px-2 py-0.5 font-semibold border ${badge.className}`}>
+                                  {badge.label}
+                                </span>
+                              </td>
+                              {isSystemAdmin && (
+                                <td className="py-3 px-4">
+                                  <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                    {st !== 'active' && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleSetReporterStatus(r, 'active')}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
+                                        title="সক্রিয় করুন"
+                                      >
+                                        <CheckCircle2 className="w-3.5 h-3.5" />
+                                        সক্রিয়
+                                      </button>
+                                    )}
+                                    {st !== 'suspended' && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleSetReporterStatus(r, 'suspended')}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50"
+                                        title="সাসপেন্ড করুন"
+                                      >
+                                        <Ban className="w-3.5 h-3.5" />
+                                        সাসপেন্ড
+                                      </button>
+                                    )}
+                                    {st !== 'reported' && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleSetReporterStatus(r, 'reported')}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-orange-50 text-orange-800 border border-orange-200 hover:bg-orange-100 disabled:opacity-50"
+                                        title="রিপোর্ট করুন"
+                                      >
+                                        <Flag className="w-3.5 h-3.5" />
+                                        রিপোর্ট
+                                      </button>
+                                    )}
+                                    {st !== 'rejected' && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleSetReporterStatus(r, 'rejected')}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-neutral-100 text-neutral-700 border border-neutral-300 hover:bg-neutral-200 disabled:opacity-50"
+                                        title="রিজেক্ট করুন"
+                                      >
+                                        <XCircle className="w-3.5 h-3.5" />
+                                        রিজেক্ট
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingReporter(r)}
+                                      className="p-1.5 text-neutral-700 hover:text-red-700 border border-transparent hover:border-neutral-200"
+                                      title="সম্পাদনা"
+                                    >
+                                      <Edit3 className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => setConfirmDeleteReporter(r)}
+                                      className="p-1.5 text-red-700 hover:bg-red-50 border border-transparent hover:border-red-200 disabled:opacity-50"
+                                      title="ডিলিট"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* 6. ADVERTISEMENT MANAGEMENT (9 Positions + Direct + HTML + AdSense + Pause/Resume/Expiry) */}
           {tab === 'ads' && isSystemAdmin && (
@@ -2117,9 +2323,15 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
                     className="hidden"
                     onChange={async (e) => {
                       const f = e.target.files?.[0];
+                      e.target.value = '';
                       if (!f) return;
-                      const url = await uploadImage(f, 'logo');
-                      setSettingsForm((prev) => ({ ...prev, logo_url: url }));
+                      try {
+                        const url = await uploadImage(f, 'logo');
+                        setSettingsForm((prev) => ({ ...prev, logo_url: url }));
+                        notify(true, 'লোগো আপলোড হয়েছে। পরিবর্তন স্থায়ী করতে নিচের "সেটিংস সংরক্ষণ করুন" বাটনে ক্লিক করুন।');
+                      } catch (err) {
+                        notify(false, err instanceof Error ? err.message : 'লোগো আপলোড করা যায়নি।');
+                      }
                     }}
                   />
                 </div>
@@ -2665,6 +2877,64 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
               >
                 <Trash2 className="w-4 h-4" />
                 {userActionId === String(confirmDeleteUser.id) ? 'মুছে ফেলা হচ্ছে...' : 'স্থায়ীভাবে মুছে ফেলুন'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteReporter && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => {
+            if (reporterActionId !== confirmDeleteReporter.id) {
+              setConfirmDeleteReporter(null);
+            }
+          }}
+        >
+          <div
+            className="bg-white border border-neutral-300 max-w-md w-full p-6 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-neutral-200 pb-3 mb-4">
+              <div>
+                <h3 className="text-lg font-bold text-neutral-950">প্রতিবেদক মুছে ফেলুন</h3>
+                <p className="text-xs text-neutral-500 mt-0.5">এই কাজটি পূর্বাবস্থায় ফেরানো যাবে না।</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteReporter(null)}
+                disabled={reporterActionId === confirmDeleteReporter.id}
+                className="p-1 text-neutral-500 hover:text-neutral-900"
+                aria-label="বন্ধ করুন"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-sm text-neutral-800 leading-relaxed mb-5">
+              আপনি কি নিশ্চিতভাবে <strong>{confirmDeleteReporter.name}</strong>
+              {confirmDeleteReporter.user_email || confirmDeleteReporter.email
+                ? ` (${confirmDeleteReporter.user_email || confirmDeleteReporter.email})`
+                : ''}{' '}
+              প্রতিবেদক প্রোফাইলটি স্থায়ীভাবে মুছে ফেলতে চান? এই প্রতিবেদকের প্রকাশিত সংবাদগুলো অক্ষত থাকবে।
+            </p>
+            <div className="flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteReporter(null)}
+                disabled={reporterActionId === confirmDeleteReporter.id}
+                className="px-4 py-2 text-sm font-semibold border border-neutral-300 text-neutral-800 hover:bg-neutral-100 disabled:opacity-50"
+              >
+                বাতিল
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteReporter}
+                disabled={reporterActionId === confirmDeleteReporter.id}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold bg-red-700 hover:bg-red-800 text-white disabled:opacity-60"
+              >
+                <Trash2 className="w-4 h-4" />
+                {reporterActionId === confirmDeleteReporter.id ? 'মুছে ফেলা হচ্ছে...' : 'স্থায়ীভাবে মুছে ফেলুন'}
               </button>
             </div>
           </div>

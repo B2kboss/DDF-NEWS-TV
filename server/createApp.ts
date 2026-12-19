@@ -57,6 +57,7 @@ import {
   deleteCommentInSupabase,
   deleteMediaInSupabase,
   deleteNewsInSupabase,
+  deleteReporterInSupabase,
   deleteUserInSupabase,
   findSupabaseUserByEmail,
   findSupabaseUserById,
@@ -529,11 +530,19 @@ export function createApp(): express.Express {
       }
 
       fs.writeFileSync(resolvedTarget, file.buffer);
+      const supabaseConfigured = isServerSupabaseConfigured();
       const supabaseUrl = await uploadBufferToSupabaseStorage(
         filename,
         file.buffer,
         file.mimetype || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
       );
+      if (supabaseConfigured && !supabaseUrl) {
+        res.status(502).json({
+          error:
+            'Supabase Storage-এ ফাইল আপলোড করা যায়নি। অনুগ্রহ করে news-media বাকেটটি তৈরি ও public আছে কি না এবং SUPABASE_SERVICE_ROLE_KEY ঠিক আছে কি না যাচাই করুন।',
+        });
+        return;
+      }
       const fileUrl = supabaseUrl || `/uploads/${filename}`;
 
       const mediaType = ['photo', 'video', 'logo', 'ad'].includes(req.body?.media_type)
@@ -542,15 +551,19 @@ export function createApp(): express.Express {
       const title = sanitizePlainText(req.body?.title, 160) || file.originalname || filename;
       const caption = sanitizePlainText(req.body?.caption, 300);
 
-      if (isServerSupabaseConfigured()) {
-        await createMediaInSupabase({
-          title,
-          caption,
-          file_url: fileUrl,
-          media_type: mediaType,
-          category_tag: sanitizePlainText(req.body?.category_tag, 80),
-          user: req.user!,
-        });
+      if (supabaseConfigured) {
+        try {
+          await createMediaInSupabase({
+            title,
+            caption,
+            file_url: fileUrl,
+            media_type: mediaType,
+            category_tag: sanitizePlainText(req.body?.category_tag, 80),
+            user: req.user!,
+          });
+        } catch (mediaErr) {
+          console.warn('Supabase media_gallery insert skipped after upload:', mediaErr);
+        }
       } else {
         db.prepare(
           'INSERT INTO media_gallery (title, caption, file_url, media_type, category_tag, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)',
@@ -2340,15 +2353,36 @@ export function createApp(): express.Express {
     }
   });
 
+  const VALID_REPORTER_STATUSES = new Set([
+    'pending',
+    'active',
+    'suspended',
+    'reported',
+    'rejected',
+  ]);
+
   app.put('/api/admin/reporters/:id', ...requireSystemAdmin, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'সঠিক প্রতিবেদক আইডি প্রদান করুন।' });
+        return;
+      }
       const name = sanitizePlainText(req.body?.name, 120);
       const designation = sanitizePlainText(req.body?.designation, 120);
       const beatLocation = sanitizePlainText(req.body?.beat_location, 120);
       const phone = sanitizePlainText(req.body?.phone, 40);
       const bio = sanitizePlainText(req.body?.bio, 400);
-      const isActive = req.body?.is_active === false ? 0 : 1;
+      const statusReason = sanitizePlainText(req.body?.status_reason, 300);
+      const requestedStatus = sanitizePlainText(req.body?.status, 20).toLowerCase();
+      const nextStatus = VALID_REPORTER_STATUSES.has(requestedStatus)
+        ? requestedStatus
+        : req.body?.is_active === false
+          ? 'suspended'
+          : 'active';
+      const isActive = nextStatus === 'active' ? 1 : 0;
+      const nowIso = new Date().toISOString();
+
       if (isServerSupabaseConfigured()) {
         await updateReporterInSupabase(id, {
           name,
@@ -2356,17 +2390,84 @@ export function createApp(): express.Express {
           beat_location: beatLocation,
           phone,
           bio,
+          status: nextStatus,
+          status_reason: statusReason,
+          status_updated_at: nowIso,
           is_active: Boolean(isActive),
         });
       } else {
         db.prepare(
-          'UPDATE reporters SET name = ?, designation = ?, beat_location = ?, phone = ?, bio = ?, is_active = ? WHERE id = ?',
-        ).run(name, designation, beatLocation, phone, bio, isActive, id);
+          'UPDATE reporters SET name = ?, designation = ?, beat_location = ?, phone = ?, bio = ?, status = ?, status_reason = ?, status_updated_at = ?, is_active = ? WHERE id = ?',
+        ).run(name, designation, beatLocation, phone, bio, nextStatus, statusReason, nowIso, isActive, id);
       }
-      res.json({ ok: true });
+      res.json({ ok: true, status: nextStatus, is_active: isActive });
     } catch (err) {
       console.error('Update reporter error:', err);
       res.status(500).json({ error: 'প্রতিবেদকের তথ্য হালনাগাদ করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin/reporters/:id/status', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'সঠিক প্রতিবেদক আইডি প্রদান করুন।' });
+        return;
+      }
+      const nextStatus = sanitizePlainText(req.body?.status, 20).toLowerCase();
+      if (!VALID_REPORTER_STATUSES.has(nextStatus)) {
+        res.status(400).json({ error: 'অবৈধ স্ট্যাটাস নির্বাচন করা হয়েছে।' });
+        return;
+      }
+      const statusReason = sanitizePlainText(req.body?.reason ?? req.body?.status_reason, 300);
+      const isActive = nextStatus === 'active' ? 1 : 0;
+      const nowIso = new Date().toISOString();
+
+      if (isServerSupabaseConfigured()) {
+        await updateReporterInSupabase(id, {
+          status: nextStatus,
+          status_reason: statusReason,
+          status_updated_at: nowIso,
+          is_active: Boolean(isActive),
+        });
+      } else {
+        const result = db
+          .prepare(
+            'UPDATE reporters SET status = ?, status_reason = ?, status_updated_at = ?, is_active = ? WHERE id = ?',
+          )
+          .run(nextStatus, statusReason, nowIso, isActive, id);
+        if (result.changes === 0) {
+          res.status(404).json({ error: 'প্রতিবেদক পাওয়া যায়নি।' });
+          return;
+        }
+      }
+      res.json({ ok: true, status: nextStatus, is_active: isActive });
+    } catch (err) {
+      console.error('Update reporter status error:', err);
+      res.status(500).json({ error: 'প্রতিবেদকের স্ট্যাটাস পরিবর্তন করা যায়নি।' });
+    }
+  });
+
+  app.delete('/api/admin/reporters/:id', ...requireSystemAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'সঠিক প্রতিবেদক আইডি প্রদান করুন।' });
+        return;
+      }
+      if (isServerSupabaseConfigured()) {
+        await deleteReporterInSupabase(id);
+      } else {
+        const result = db.prepare('DELETE FROM reporters WHERE id = ?').run(id);
+        if (result.changes === 0) {
+          res.status(404).json({ error: 'প্রতিবেদক পাওয়া যায়নি।' });
+          return;
+        }
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete reporter error:', err);
+      res.status(500).json({ error: 'প্রতিবেদক মুছে ফেলা যায়নি।' });
     }
   });
 
@@ -2787,7 +2888,23 @@ export function createApp(): express.Express {
 
       res.json({ settings: getAllSettingsMap() });
     } catch (err) {
+      const code = String((err as { code?: string })?.code || '');
+      const message = String((err as { message?: string })?.message || '').toLowerCase();
       console.error('Update settings error:', err);
+      if (code === '42P01' || message.includes('site_settings')) {
+        res.status(500).json({
+          error:
+            'Supabase-এ public.site_settings টেবিলটি পাওয়া যায়নি বা স্কিমা অসম্পূর্ণ। অনুগ্রহ করে SQL সেটআপ স্ক্রিপ্টটি রান করুন।',
+        });
+        return;
+      }
+      if (code === '42501' || message.includes('permission denied') || message.includes('row-level security')) {
+        res.status(500).json({
+          error:
+            'Supabase পারমিশন এরর: সার্ভার এনভায়রনমেন্টে SUPABASE_SERVICE_ROLE_KEY সঠিকভাবে সেট করা আছে কি না এবং site_settings পারমিশন চালু আছে কি না যাচাই করুন।',
+        });
+        return;
+      }
       res.status(500).json({ error: 'সেটিংস সংরক্ষণ করা যায়নি।' });
     }
   });
