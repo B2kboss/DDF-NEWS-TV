@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowRight, Camera, Clock, Image as ImageIcon, PenSquare, Play, Radio } from 'lucide-react';
 import { usePortal } from '../context/PortalContext.tsx';
 import { useDocumentSEO } from '../lib/seo.ts';
-import { toBengaliDigits } from '../lib/formatters.ts';
+import { getParentCategories, toBengaliDigits } from '../lib/formatters.ts';
 import { NewsCard } from '../components/NewsCard.tsx';
 import { AdSlot } from '../components/AdSlot.tsx';
 import type { MediaItem, NewsItem } from '../types/news.ts';
@@ -78,7 +78,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       : latestNews.filter((n) => n.id !== leadStory?.id)
   ).slice(0, 4);
 
-  const parentCategories = categories.filter((c) => !c.parent_id);
+  const parentCategories = getParentCategories(categories);
 
   const belongsToParentOrChild = (
     article: NewsItem,
@@ -111,6 +111,10 @@ export function HomePage({ onNavigate }: HomePageProps) {
     : [];
   const splitPillarSlugs = ['divisional', 'national'];
   const bottomPillarSlugs = ['international', 'health-tips'];
+  const flagshipSlugs = new Set(['jamalpur', ...splitPillarSlugs, ...bottomPillarSlugs]);
+  const extraPillarSlugs = parentCategories
+    .filter((c) => !flagshipSlugs.has(c.slug))
+    .map((c) => c.slug);
 
   return (
     <main className="w-full min-w-0">
@@ -574,7 +578,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           <section className="ddf-container pb-8 sm:pb-10 space-y-10">
             <AdSlot position="between_sections" />
 
-            {bottomPillarSlugs.map((slug) => {
+            {[...bottomPillarSlugs, ...extraPillarSlugs].map((slug) => {
               const parent = parentCategories.find((c) => c.slug === slug);
               if (!parent) return null;
               const children = categories.filter((c) => c.parent_id === parent.id);

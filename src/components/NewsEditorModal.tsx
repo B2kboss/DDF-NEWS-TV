@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { usePortal } from '../context/PortalContext.tsx';
-import { parseGalleryImages } from '../lib/formatters.ts';
+import { getParentCategories, parseGalleryImages } from '../lib/formatters.ts';
 import { parseJsonResponse } from '../lib/safeJson.ts';
 import { RichTextEditor } from './RichTextEditor.tsx';
 import type { NewsItem } from '../types/news.ts';
@@ -245,9 +245,7 @@ export function NewsEditorModal({ article, onClose, onSaved }: NewsEditorModalPr
                 onChange={(e) => setCategoryId(Number(e.target.value))}
                 className="w-full border border-neutral-300 px-3 py-2 text-sm bg-white focus:outline-none focus:border-red-700"
               >
-                {categories
-                  .filter((c) => !c.parent_id)
-                  .map((parent) => {
+                {getParentCategories(categories).map((parent) => {
                     const children = categories.filter((c) => c.parent_id === parent.id);
                     return (
                       <optgroup key={parent.id} label={parent.name_bn}>

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { usePortal } from '../context/PortalContext.tsx';
-import { formatBanglaDateHeader } from '../lib/formatters.ts';
+import { formatBanglaDateHeader, getParentCategories } from '../lib/formatters.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { AdSlot } from './AdSlot.tsx';
 
@@ -48,7 +48,7 @@ export function SiteHeader({ currentPath, onNavigate }: SiteHeaderProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [tickerIndex, setTickerIndex] = useState(0);
 
-  const parentCategories = categories.filter((c) => !c.parent_id);
+  const parentCategories = getParentCategories(categories);
   const primaryNavCategories = parentCategories.slice(0, 6);
 
   useEffect(() => {

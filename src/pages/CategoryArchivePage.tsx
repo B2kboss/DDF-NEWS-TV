@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Calendar, Search, X } from 'lucide-react';
 import { usePortal } from '../context/PortalContext.tsx';
 import { useDocumentSEO } from '../lib/seo.ts';
-import { toBengaliDigits } from '../lib/formatters.ts';
+import { getParentCategories, toBengaliDigits } from '../lib/formatters.ts';
 import { AdSlot } from '../components/AdSlot.tsx';
 import { NewsCard } from '../components/NewsCard.tsx';
 import type { MediaItem, NewsItem } from '../types/news.ts';
@@ -44,7 +44,7 @@ export function CategoryArchivePage({
   }, [categorySlug, initialQuery, mode]);
 
   const currentCategory = categories.find((c) => c.slug === (selectedCat || categorySlug));
-  const parentCategories = categories.filter((c) => !c.parent_id);
+  const parentCategories = getParentCategories(categories);
   const parentGroup = currentCategory
     ? currentCategory.parent_id
       ? categories.find((c) => c.id === currentCategory.parent_id) || null

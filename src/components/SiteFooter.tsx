@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Facebook, Globe, Instagram, Twitter, Youtube } from 'lucide-react';
 import { usePortal } from '../context/PortalContext.tsx';
+import { getParentCategories } from '../lib/formatters.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { AdSlot } from './AdSlot.tsx';
 
@@ -53,7 +54,7 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
     }
   };
 
-  const parentCats = categories.filter((c) => !c.parent_id);
+  const parentCats = getParentCategories(categories);
   const jamalpurParent = parentCats.find((c) => c.slug === 'jamalpur');
   const jamalpurChildren = jamalpurParent
     ? categories.filter((c) => c.parent_id === jamalpurParent.id)

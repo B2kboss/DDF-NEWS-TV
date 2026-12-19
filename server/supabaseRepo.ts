@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { AuthUser, UserRole } from './auth.ts';
 import { getSupabaseAdmin } from './supabaseAdmin.ts';
+import { OFFICIAL_CATEGORY_TAXONOMY } from './taxonomy.ts';
 
 function requireClient(): SupabaseClient {
   const client = getSupabaseAdmin();
@@ -11,7 +12,7 @@ function requireClient(): SupabaseClient {
 }
 
 function boolToInt(val: unknown): number {
-  return val === true || val === 1 || val === '1' ? 1 : 0;
+  return val === true || val === 'true' || val === 1 || val === '1' ? 1 : 0;
 }
 
 function safeLikeTerm(raw: string): string {
@@ -332,6 +333,114 @@ export async function createMediaInSupabase(input: {
   });
 }
 
+let seedingCategoriesPromise: Promise<Array<Record<string, unknown>>> | null = null;
+
+async function seedSupabaseCategoriesIfEmpty(
+  sb: SupabaseClient,
+): Promise<Array<Record<string, unknown>>> {
+  if (seedingCategoriesPromise) {
+    return seedingCategoriesPromise;
+  }
+
+  seedingCategoriesPromise = (async () => {
+    try {
+      const { count, error: countError } = await sb
+        .from('categories')
+        .select('id', { count: 'exact', head: true });
+      if (countError) {
+        console.warn('Supabase categories count check failed:', countError.message);
+        return [];
+      }
+      if (Number(count || 0) > 0) {
+        return [];
+      }
+
+      const parentPayload = OFFICIAL_CATEGORY_TAXONOMY.map((p) => ({
+        parent_id: null,
+        name_bn: p.name_bn,
+        name_en: p.name_en,
+        slug: p.slug,
+        description: p.description,
+        is_region: Boolean(p.is_region),
+        display_order: p.order,
+        is_active: true,
+      }));
+
+      const { error: parentError } = await sb
+        .from('categories')
+        .upsert(parentPayload, { onConflict: 'slug' });
+      if (parentError) {
+        console.warn('Supabase parent categories auto-seed failed:', parentError.message);
+        return [];
+      }
+
+      const { data: parentRows, error: parentFetchErr } = await sb
+        .from('categories')
+        .select('id, slug')
+        .in(
+          'slug',
+          OFFICIAL_CATEGORY_TAXONOMY.map((p) => p.slug),
+        );
+      if (parentFetchErr || !parentRows) {
+        console.warn('Supabase parent categories fetch failed:', parentFetchErr?.message);
+        return [];
+      }
+
+      const parentIdBySlug = new Map<string, number>();
+      for (const row of parentRows) {
+        parentIdBySlug.set(String(row.slug), Number(row.id));
+      }
+
+      let orderCounter = 10;
+      const childPayload: Array<Record<string, unknown>> = [];
+      for (const parent of OFFICIAL_CATEGORY_TAXONOMY) {
+        const parentId = parentIdBySlug.get(parent.slug);
+        if (!parentId) continue;
+        for (const child of parent.children) {
+          childPayload.push({
+            parent_id: parentId,
+            name_bn: child.name_bn,
+            name_en: child.name_en,
+            slug: child.slug,
+            description: child.description,
+            is_region: Boolean(child.is_region),
+            display_order: orderCounter++,
+            is_active: true,
+          });
+        }
+      }
+
+      if (childPayload.length > 0) {
+        const { error: childError } = await sb
+          .from('categories')
+          .upsert(childPayload, { onConflict: 'slug' });
+        if (childError) {
+          console.warn('Supabase child categories auto-seed failed:', childError.message);
+        }
+      }
+
+      const { data: seededRows, error: seededErr } = await sb
+        .from('categories')
+        .select('*')
+        .eq('is_active', true)
+        .order('display_order', { ascending: true })
+        .order('id', { ascending: true });
+      if (seededErr) {
+        console.warn('Supabase seeded categories re-fetch failed:', seededErr.message);
+        return [];
+      }
+      return (seededRows || []) as Array<Record<string, unknown>>;
+    } catch (err) {
+      console.warn('Supabase categories auto-seed error:', err);
+      return [];
+    } finally {
+      seedingCategoriesPromise = null;
+    }
+  })();
+
+  return seedingCategoriesPromise;
+}
+
 export async function getPublicBootstrapFromSupabase(): Promise<Record<string, unknown>> {
   const sb = requireClient();
   await Promise.all([
@@ -381,7 +490,7 @@ export async function getPublicBootstrapFromSupabase(): Promise<Record<string, u
       .eq('is_active', true),
   ]);
 
-  let categoryRows = catInitialRes.data || [];
+  let categoryRows = (catInitialRes.data || []) as Array<Record<string, unknown>>;
   if (catInitialRes.error) {
     console.warn('Supabase categories filtered query failed, retrying without optional filters:', {
       code: catInitialRes.error.code,
@@ -394,10 +503,32 @@ export async function getPublicBootstrapFromSupabase(): Promise<Record<string, u
         message: fallbackCatRes.error.message,
       });
     } else {
-      categoryRows = (fallbackCatRes.data || []).filter((c) => {
-        const active = (c as Record<string, unknown>)['is_active'];
-        return active === undefined || active === null || Boolean(active);
+      categoryRows = ((fallbackCatRes.data || []) as Array<Record<string, unknown>>).filter((c) => {
+        const active = c['is_active'];
+        return (
+          active === undefined ||
+          active === null ||
+          (active !== false && active !== 0 && active !== 'false' && active !== '0')
+        );
       });
+    }
+  } else if (categoryRows.length === 0) {
+    const seededRows = await seedSupabaseCategoriesIfEmpty(sb);
+    if (seededRows.length > 0) {
+      categoryRows = seededRows;
+    } else {
+      // Fallback in case rows exist with NULL is_active
+      const anyCatRes = await sb.from('categories').select('*').order('display_order', { ascending: true }).order('id', { ascending: true });
+      if (!anyCatRes.error && anyCatRes.data && anyCatRes.data.length > 0) {
+        categoryRows = (anyCatRes.data as Array<Record<string, unknown>>).filter((c) => {
+          const active = c['is_active'];
+          return (
+            active === undefined ||
+            active === null ||
+            (active !== false && active !== 0 && active !== 'false' && active !== '0')
+          );
+        });
+      }
     }
   }
 
@@ -1159,7 +1290,7 @@ export async function createCategoryInSupabase(input: {
   const sb = requireClient();
   const { data, error } = await sb
     .from('categories')
-    .insert(input)
+    .insert({ ...input, is_active: true })
     .select('id')
     .single();
   if (error) {

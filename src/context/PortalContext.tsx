@@ -59,22 +59,44 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
   const [reporters, setReporters] = useState<Reporter[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const refreshPortal = useCallback(async () => {
+  const refreshPortal = useCallback(async (attempt = 0): Promise<void> => {
     try {
       const res = await fetch('/api/public/bootstrap', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         setSettings({ ...DEFAULT_SETTINGS, ...(data.settings || {}) });
-        setCategories(data.categories || []);
-        setSocialLinks(data.socialLinks || []);
-        setBreakingNews(data.breakingNews || []);
-        setAds(data.ads || []);
-        setReporters(data.reporters || []);
+        const rawCats = Array.isArray(data.categories) ? data.categories : [];
+        const normalizedCats: Category[] = rawCats.map((c: Category) => {
+          const parentNum =
+            c.parent_id === null || c.parent_id === undefined || String(c.parent_id) === ''
+              ? null
+              : Number(c.parent_id);
+          return {
+            ...c,
+            id: Number(c.id),
+            parent_id: Number.isFinite(parentNum) && parentNum && parentNum > 0 ? parentNum : null,
+            display_order: Number(c.display_order ?? 0),
+            is_active: Number(c.is_active ?? 1),
+          };
+        });
+        setCategories(normalizedCats);
+        setSocialLinks(Array.isArray(data.socialLinks) ? data.socialLinks : []);
+        setBreakingNews(Array.isArray(data.breakingNews) ? data.breakingNews : []);
+        setAds(Array.isArray(data.ads) ? data.ads : []);
+        setReporters(Array.isArray(data.reporters) ? data.reporters : []);
       } else {
         console.warn('Failed to load portal bootstrap:', res.status);
+        if (attempt < 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          return refreshPortal(attempt + 1);
+        }
       }
     } catch (err) {
       console.warn('Portal bootstrap fetch error:', err);
+      if (attempt < 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        return refreshPortal(attempt + 1);
+      }
     } finally {
       setLoading(false);
     }
@@ -89,6 +111,9 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
     if (!isSupabaseConfigured || !supabaseClient) return;
     const channel = supabaseClient
       .channel('ddf-news-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, () => {
+        refreshPortal();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'breaking_news' }, () => {
         refreshPortal();
       })

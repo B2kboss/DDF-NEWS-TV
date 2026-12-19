@@ -31,7 +31,7 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { usePortal } from '../context/PortalContext.tsx';
 import { useDocumentSEO } from '../lib/seo.ts';
-import { formatBanglaDateTime, toBengaliDigits } from '../lib/formatters.ts';
+import { formatBanglaDateTime, getParentCategories, toBengaliDigits } from '../lib/formatters.ts';
 import { BrandLogo } from '../components/BrandLogo.tsx';
 import { NewsEditorModal } from '../components/NewsEditorModal.tsx';
 import type {
@@ -988,9 +988,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
                     className="w-full border border-neutral-300 px-3 py-2 text-sm bg-white"
                   >
                     <option value="">নতুন মূল বিভাগ</option>
-                    {categories
-                      .filter((c) => !c.parent_id)
-                      .map((p) => (
+                    {getParentCategories(categories).map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name_bn}
                         </option>
@@ -1045,9 +1043,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
               </form>
 
               <div className="space-y-4">
-                {categories
-                  .filter((c) => !c.parent_id)
-                  .map((parent) => {
+                {getParentCategories(categories).map((parent) => {
                     const children = categories.filter((c) => c.parent_id === parent.id);
                     return (
                       <div key={parent.id} className="bg-white border border-neutral-200">

@@ -273,3 +273,6 @@ FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
 
 CREATE TRIGGER trg_news_updated BEFORE UPDATE ON public.news
 FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
+
+-- After running this schema, run supabase/migrations/002_seed_default_categories.sql
+-- (the app server also auto-seeds default categories on first request if public.categories is empty).

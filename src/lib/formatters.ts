@@ -103,3 +103,10 @@ export function estimateReadingTimeBn(html?: string): string {
   const minutes = Math.max(1, Math.ceil(words / 180));
   return `${toBengaliDigits(minutes)} মিনিট পাঠ`;
 }
+
+export function getParentCategories<T extends { id: number; parent_id: number | null }>(
+  categories: T[],
+): T[] {
+  const ids = new Set(categories.map((c) => c.id));
+  return categories.filter((c) => !c.parent_id || !ids.has(c.parent_id));
+}
