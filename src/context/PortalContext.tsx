@@ -50,6 +50,72 @@ const DEFAULT_SETTINGS: SiteSettings = {
 
 const PortalContext = createContext<PortalContextValue | null>(null);
 
+function normalizeCategoryItem(c: Record<string, unknown>): Category {
+  const parentRaw = c['parent_id'];
+  const parentNum =
+    parentRaw === null || parentRaw === undefined || String(parentRaw) === ''
+      ? null
+      : Number(parentRaw);
+  const activeRaw = c['is_active'];
+  const isActive =
+    activeRaw === undefined || activeRaw === null
+      ? 1
+      : activeRaw === true || activeRaw === 'true' || activeRaw === 1 || activeRaw === '1'
+        ? 1
+        : 0;
+  const slug = String(c['slug'] || c['id'] || '').trim();
+  const nameBn = String(c['name_bn'] || c['name'] || c['title'] || c['name_en'] || slug || 'বিভাগ').trim();
+  const regionRaw = c['is_region'];
+  return {
+    ...(c as unknown as Category),
+    id: Number(c['id']),
+    parent_id: Number.isFinite(parentNum) && parentNum && parentNum > 0 ? parentNum : null,
+    name_bn: nameBn,
+    name_en: String(c['name_en'] || nameBn),
+    slug,
+    description: String(c['description'] || ''),
+    is_region: regionRaw === true || regionRaw === 'true' || regionRaw === 1 || regionRaw === '1' ? 1 : 0,
+    display_order: Number(c['display_order'] ?? c['sort_order'] ?? 0),
+    is_active: isActive,
+  };
+}
+
+async function fetchPublicCategoriesFallback(): Promise<Category[]> {
+  if (!isSupabaseConfigured || !supabaseClient) return [];
+  try {
+    let res = await supabaseClient
+      .from('categories')
+      .select('*')
+      .order('display_order', { ascending: true })
+      .order('id', { ascending: true });
+    if (res.error) {
+      res = await supabaseClient
+        .from('categories')
+        .select('*')
+        .order('id', { ascending: true });
+    }
+    if (res.error || !Array.isArray(res.data)) {
+      if (res.error) {
+        console.warn('Supabase categories fallback query failed:', res.error.message);
+      }
+      return [];
+    }
+    return (res.data as Array<Record<string, unknown>>)
+      .filter((c) => {
+        const active = c['is_active'];
+        return (
+          active === undefined ||
+          active === null ||
+          (active !== false && active !== 0 && active !== 'false' && active !== '0')
+        );
+      })
+      .map(normalizeCategoryItem);
+  } catch (err) {
+    console.warn('Supabase categories fallback fetch error:', err);
+    return [];
+  }
+}
+
 export function PortalProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<SiteSettings>(DEFAULT_SETTINGS);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -66,19 +132,13 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
         const data = await res.json();
         setSettings({ ...DEFAULT_SETTINGS, ...(data.settings || {}) });
         const rawCats = Array.isArray(data.categories) ? data.categories : [];
-        const normalizedCats: Category[] = rawCats.map((c: Category) => {
-          const parentNum =
-            c.parent_id === null || c.parent_id === undefined || String(c.parent_id) === ''
-              ? null
-              : Number(c.parent_id);
-          return {
-            ...c,
-            id: Number(c.id),
-            parent_id: Number.isFinite(parentNum) && parentNum && parentNum > 0 ? parentNum : null,
-            display_order: Number(c.display_order ?? 0),
-            is_active: Number(c.is_active ?? 1),
-          };
-        });
+        let normalizedCats = rawCats.map((c: Record<string, unknown>) => normalizeCategoryItem(c));
+        if (normalizedCats.length === 0) {
+          const fallbackCats = await fetchPublicCategoriesFallback();
+          if (fallbackCats.length > 0) {
+            normalizedCats = fallbackCats;
+          }
+        }
         setCategories(normalizedCats);
         setSocialLinks(Array.isArray(data.socialLinks) ? data.socialLinks : []);
         setBreakingNews(Array.isArray(data.breakingNews) ? data.breakingNews : []);
@@ -90,12 +150,20 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
           await new Promise((resolve) => window.setTimeout(resolve, 1200));
           return refreshPortal(attempt + 1);
         }
+        const fallbackCats = await fetchPublicCategoriesFallback();
+        if (fallbackCats.length > 0) {
+          setCategories(fallbackCats);
+        }
       }
     } catch (err) {
       console.warn('Portal bootstrap fetch error:', err);
       if (attempt < 1) {
         await new Promise((resolve) => window.setTimeout(resolve, 1200));
         return refreshPortal(attempt + 1);
+      }
+      const fallbackCats = await fetchPublicCategoriesFallback();
+      if (fallbackCats.length > 0) {
+        setCategories(fallbackCats);
       }
     } finally {
       setLoading(false);
